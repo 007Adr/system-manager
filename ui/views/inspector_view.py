@@ -2,7 +2,7 @@
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QTableWidget, QTableWidgetItem,
     QCheckBox, QLineEdit, QLabel, QPushButton, QHeaderView, QMenu, QMessageBox,
-    QFileDialog, QProgressBar, QComboBox, QSpinBox
+    QFileDialog, QProgressBar, QComboBox, QSpinBox, QAbstractItemView
 )
 from PySide6.QtCore import (
     QTimer, Qt, QRunnable, Slot, QObject, Signal, QThreadPool, QPoint, QMutex,
@@ -20,6 +20,7 @@ from modules.network.inspector import (
     ConnectionMonitor, PortScanner, get_connection_monitor,
     get_service_name, quick_ping
 )
+from ui.widgets.context_actions import add_block_ip_action, add_traceroute_action
 
 
 class WorkerSignals(QObject):
@@ -135,6 +136,9 @@ class ActiveConnectionsTab(QWidget):
         header.setSectionResizeMode(6, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(7, QHeaderView.ResizeToContents)
         self.table.setSortingEnabled(True)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_table_context_menu)
         self.table.setMaximumHeight(400)
@@ -201,14 +205,17 @@ class ActiveConnectionsTab(QWidget):
         """Update table with current connections (smart update, no flicker)."""
         filtered = self._get_filtered_connections()
         
-        # Resize table if needed
+        # Resize table if needed. NOTE: `QTableWidget` has no
+        # `insertRows`/`removeRows` (only the singular `insertRow`/
+        # `removeRow`) — `setRowCount` is the correct one-shot equivalent
+        # for growing/shrinking to `target_rows` (pre-existing bug fixed
+        # here because it was crashing this view's 3s auto-refresh
+        # whenever the row count changed; unrelated to the context-menu
+        # additions below, but needed for this view to run at all).
         current_rows = self.table.rowCount()
         target_rows = len(filtered)
-        
-        if target_rows > current_rows:
-            self.table.insertRows(current_rows, target_rows - current_rows)
-        elif target_rows < current_rows:
-            self.table.removeRows(target_rows, current_rows - target_rows)
+        if target_rows != current_rows:
+            self.table.setRowCount(target_rows)
         
         # Update cell contents
         for row, conn in enumerate(filtered):
@@ -297,6 +304,15 @@ class ActiveConnectionsTab(QWidget):
         
         # Ping
         ping_action = menu.addAction('Ping / Diagnostic')
+
+        menu.addSeparator()
+        # Traceroute + Block IP reuse the shared context-menu helpers so
+        # they behave identically to the same actions on other views.
+        add_traceroute_action(menu, conn.remote_ip, self.pool, self)
+        add_block_ip_action(menu, conn.remote_ip, self.pool, self)
+
+        menu.addSeparator()
+        export_selection_action = menu.addAction('Exporter la sélection en CSV')
         
         action = menu.exec_(self.table.viewport().mapToGlobal(pos))
         
@@ -308,6 +324,46 @@ class ActiveConnectionsTab(QWidget):
             QMessageBox.information(self, 'Copié', f'IP {conn.remote_ip} copiée au presse-papiers')
         elif action == ping_action:
             self._do_ping(conn.remote_ip)
+        elif action == export_selection_action:
+            self._on_export_selection_csv()
+
+    def _on_export_selection_csv(self):
+        """Export only the currently-selected rows to CSV (right-click
+        menu), as opposed to the toolbar button which exports everything."""
+        selected_rows = sorted({idx.row() for idx in self.table.selectionModel().selectedRows()})
+        if not selected_rows:
+            selected_rows = sorted({item.row() for item in self.table.selectedItems()})
+        if not selected_rows:
+            QMessageBox.information(self, 'Aucune sélection', 'Sélectionnez au moins une ligne à exporter.')
+            return
+
+        filtered = self._get_filtered_connections()
+        rows_to_export = [filtered[r] for r in selected_rows if r < len(filtered)]
+        if not rows_to_export:
+            return
+
+        path, _ = QFileDialog.getSaveFileName(
+            self, 'Exporter la sélection', 'connections_selection.csv', 'CSV Files (*.csv)'
+        )
+        if not path:
+            return
+
+        try:
+            with open(path, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow([
+                    'Processus', 'PID', 'Protocole', 'IP Local', 'Port Local',
+                    'IP Distant', 'Port Distant', 'État'
+                ])
+                for conn in rows_to_export:
+                    writer.writerow([
+                        conn.process_name, conn.pid, conn.protocol,
+                        conn.local_ip, conn.local_port,
+                        conn.remote_ip, conn.remote_port, conn.state
+                    ])
+            QMessageBox.information(self, 'Succès', f'{len(rows_to_export)} ligne(s) exportée(s) vers {path}')
+        except OSError as e:
+            QMessageBox.warning(self, 'Erreur', f'Erreur lors de l\'export: {e}')
     
     def _do_kill_process(self, pid: int, proc_name: str):
         """Kill a process."""
@@ -447,6 +503,7 @@ class PortScannerTab(QWidget):
         header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.Stretch)
         self.results_table.setSortingEnabled(True)
+        self.results_table.setAlternatingRowColors(True)
         layout.addWidget(self.results_table)
         
         # Summary

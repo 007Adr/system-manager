@@ -1,14 +1,17 @@
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QHBoxLayout, QTableWidget, QTableWidgetItem,
-    QSizePolicy, QHeaderView, QCheckBox, QMessageBox, QMenu
+    QSizePolicy, QHeaderView, QCheckBox, QMessageBox, QMenu, QTabWidget,
+    QTreeWidget, QTreeWidgetItem, QPushButton, QAbstractItemView,
 )
-from PySide6.QtCore import QTimer, Qt, QPoint
+from PySide6.QtCore import QTimer, Qt, QPoint, QThreadPool
 import pyqtgraph as pg
 from collections import deque
 from typing import List
 import psutil
 
 from modules.performance.metrics import _collector, MetricsCollector, ProcessEntry
+from modules.system.process_control import build_process_tree, kill_process_tree
+from ui.workers import FuncWorker
 
 
 def _format_bytes(n: int) -> str:
@@ -30,6 +33,131 @@ def _format_mbps(bps: float) -> str:
     return f"{mib:.2f} MB/s"
 
 
+class ProcessTreeTab(QWidget):
+    """Process forest visualizer with kill-tree action."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel('<b>Arborescence des processus</b>'))
+
+        btn_row = QHBoxLayout()
+        self.refresh_btn = QPushButton('Actualiser')
+        self.refresh_btn.clicked.connect(self.reload)
+        btn_row.addWidget(self.refresh_btn)
+        self.kill_btn = QPushButton('Tuer l\'arbre')
+        self.kill_btn.clicked.connect(self._on_kill_tree)
+        btn_row.addWidget(self.kill_btn)
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(['Nom', 'PID', 'Utilisateur', 'CPU %', 'RAM (Mo)'])
+        self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in range(1, 5):
+            self.tree.header().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._on_context_menu)
+        layout.addWidget(self.tree)
+
+        self.status_label = QLabel('Prêt')
+        layout.addWidget(self.status_label)
+
+        self.pool = QThreadPool.globalInstance()
+        self.reload()
+
+    def reload(self):
+        self.status_label.setText('Chargement…')
+        self.refresh_btn.setEnabled(False)
+        worker = FuncWorker(build_process_tree)
+        worker.signals.finished.connect(self._on_loaded)
+        self.pool.start(worker)
+
+    def _on_loaded(self, result):
+        self.refresh_btn.setEnabled(True)
+        if isinstance(result, Exception):
+            self.status_label.setText(f'Erreur: {result}')
+            return
+        self.tree.clear()
+
+        def add_nodes(nodes, parent_item=None):
+            for node in nodes or []:
+                cols = [
+                    node.name,
+                    str(node.pid),
+                    node.username or '',
+                    f'{node.cpu_percent:.1f}',
+                    f'{node.memory_mb:.1f}',
+                ]
+                item = QTreeWidgetItem(cols)
+                item.setData(1, Qt.UserRole, node.pid)
+                if parent_item is None:
+                    self.tree.addTopLevelItem(item)
+                else:
+                    parent_item.addChild(item)
+                add_nodes(node.children, item)
+
+        add_nodes(result or [])
+        self.status_label.setText(f'{self.tree.topLevelItemCount()} racine(s)')
+
+    def _selected_pid(self):
+        item = self.tree.currentItem()
+        if item is None:
+            return None
+        try:
+            return int(item.data(1, Qt.UserRole) or item.text(1))
+        except (TypeError, ValueError):
+            return None
+
+    def _on_kill_tree(self):
+        pid = self._selected_pid()
+        if pid is None:
+            QMessageBox.information(self, 'Arborescence', 'Sélectionnez un processus.')
+            return
+        reply = QMessageBox.question(
+            self,
+            'Confirmation',
+            f'Tuer le processus {pid} et tous ses descendants ?',
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        worker = FuncWorker(kill_process_tree, pid)
+        worker.signals.finished.connect(self._on_kill_done)
+        self.pool.start(worker)
+
+    def _on_kill_done(self, result):
+        if isinstance(result, Exception):
+            QMessageBox.warning(self, 'Arborescence', str(result))
+            return
+        if not getattr(result, 'success', False):
+            failed = getattr(result, 'failed', []) or []
+            detail = '; '.join(
+                f"{f.get('pid')}: {f.get('error')}" for f in failed[:5]
+            ) or 'échec'
+            QMessageBox.warning(self, 'Arborescence', f'Échec partiel: {detail}')
+        else:
+            QMessageBox.information(
+                self, 'Arborescence',
+                f"Arbre tué ({getattr(result, 'killed_count', 0)} processus).",
+            )
+        self.reload()
+
+    def _on_context_menu(self, pos: QPoint):
+        item = self.tree.itemAt(pos)
+        if item is None:
+            return
+        self.tree.setCurrentItem(item)
+        menu = QMenu(self)
+        action = menu.addAction("Tuer l'arbre")
+        chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
+        if chosen == action:
+            self._on_kill_tree()
+
+
 class PerformanceView(QWidget):
     def __init__(self, parent=None, history=120, top_n=15):
         super().__init__(parent)
@@ -47,8 +175,13 @@ class PerformanceView(QWidget):
         self.disk_write_history = deque(maxlen=self.history_len)
         self.time_history = deque(maxlen=self.history_len)
 
-        # UI
-        root = QVBoxLayout(self)
+        # UI — tabs: live metrics + process tree
+        outer = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs)
+
+        metrics_tab = QWidget()
+        root = QVBoxLayout(metrics_tab)
         header = QLabel("<b>Performances (Temps réel)</b>")
         header.setAlignment(Qt.AlignLeft)
         root.addWidget(header)
@@ -111,6 +244,7 @@ class PerformanceView(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
         self.table.setSortingEnabled(True)
+        self.table.setAlternatingRowColors(True)
         self.table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_table_context_menu)
@@ -125,6 +259,10 @@ class PerformanceView(QWidget):
 
         root.addWidget(QLabel("<i>Top processus (par CPU)</i>"))
         root.addWidget(self.table, stretch=1)
+
+        self.tabs.addTab(metrics_tab, 'Temps réel')
+        self.process_tree_tab = ProcessTreeTab()
+        self.tabs.addTab(self.process_tree_tab, 'Arborescence')
 
         # timers
         self.update_interval_ms = 1000   # graphs update every 1s

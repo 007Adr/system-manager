@@ -57,23 +57,25 @@ def save_theme(theme: str) -> None:
 
 
 def _dark_palette() -> QPalette:
+    """"Deep Space" palette: slate-900 background, slate-800 surfaces,
+    cyan accent — matches ui/styles/dark.qss."""
     p = QPalette()
-    p.setColor(QPalette.Window, QColor(30, 31, 34))
-    p.setColor(QPalette.WindowText, QColor(224, 224, 224))
-    p.setColor(QPalette.Base, QColor(24, 25, 27))
-    p.setColor(QPalette.AlternateBase, QColor(38, 39, 43))
-    p.setColor(QPalette.ToolTipBase, QColor(45, 45, 48))
-    p.setColor(QPalette.ToolTipText, QColor(224, 224, 224))
-    p.setColor(QPalette.Text, QColor(224, 224, 224))
-    p.setColor(QPalette.Button, QColor(43, 44, 48))
-    p.setColor(QPalette.ButtonText, QColor(224, 224, 224))
-    p.setColor(QPalette.BrightText, QColor(255, 90, 90))
-    p.setColor(QPalette.Link, QColor(88, 156, 255))
-    p.setColor(QPalette.Highlight, QColor(47, 111, 237))
-    p.setColor(QPalette.HighlightedText, QColor(255, 255, 255))
-    p.setColor(QPalette.Disabled, QPalette.Text, QColor(110, 110, 112))
-    p.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(110, 110, 112))
-    p.setColor(QPalette.Disabled, QPalette.WindowText, QColor(110, 110, 112))
+    p.setColor(QPalette.Window, QColor(0x0F, 0x17, 0x2A))
+    p.setColor(QPalette.WindowText, QColor(0xE2, 0xE8, 0xF0))
+    p.setColor(QPalette.Base, QColor(0x13, 0x1C, 0x2E))
+    p.setColor(QPalette.AlternateBase, QColor(0x1E, 0x29, 0x3B))
+    p.setColor(QPalette.ToolTipBase, QColor(0x1E, 0x29, 0x3B))
+    p.setColor(QPalette.ToolTipText, QColor(0xE2, 0xE8, 0xF0))
+    p.setColor(QPalette.Text, QColor(0xE2, 0xE8, 0xF0))
+    p.setColor(QPalette.Button, QColor(0x1E, 0x29, 0x3B))
+    p.setColor(QPalette.ButtonText, QColor(0xE2, 0xE8, 0xF0))
+    p.setColor(QPalette.BrightText, QColor(0xF8, 0x71, 0x71))
+    p.setColor(QPalette.Link, QColor(0x22, 0xD3, 0xEE))
+    p.setColor(QPalette.Highlight, QColor(0x22, 0xD3, 0xEE))
+    p.setColor(QPalette.HighlightedText, QColor(0x0F, 0x17, 0x2A))
+    p.setColor(QPalette.Disabled, QPalette.Text, QColor(0x47, 0x55, 0x69))
+    p.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(0x47, 0x55, 0x69))
+    p.setColor(QPalette.Disabled, QPalette.WindowText, QColor(0x47, 0x55, 0x69))
     return p
 
 

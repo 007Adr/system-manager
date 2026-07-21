@@ -1,28 +1,8 @@
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel, QFormLayout, QLineEdit, QPushButton
-from PySide6.QtCore import Qt, QRunnable, Slot, QObject, Signal, QThreadPool
+from PySide6.QtCore import Qt, QThreadPool
 
 from modules.filesystem.path_resolver import resolve_user_paths
-
-
-class WorkerSignals(QObject):
-    finished = Signal(object)
-
-
-class FuncWorker(QRunnable):
-    def __init__(self, fn, *args, **kwargs):
-        super().__init__()
-        self.fn = fn
-        self.args = args
-        self.kwargs = kwargs
-        self.signals = WorkerSignals()
-
-    @Slot()
-    def run(self):
-        try:
-            res = self.fn(*self.args, **self.kwargs)
-        except Exception as e:
-            res = e
-        self.signals.finished.emit(res)
+from ui.workers import FuncWorker
 
 
 class FilesystemWidget(QWidget):

@@ -1,6 +1,6 @@
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel, QTableView, QPushButton, QHeaderView, QHBoxLayout, QMenu, QApplication, QMessageBox, QFileDialog, QCheckBox
 from PySide6.QtGui import QIcon, QColor, QBrush, QStandardItemModel, QStandardItem, QAction, QCursor
-from PySide6.QtCore import Qt, QRunnable, Slot, QObject, Signal, QThreadPool, QPoint, QSortFilterProxyModel
+from PySide6.QtCore import Qt, QThreadPool, QPoint, QSortFilterProxyModel
 
 import os
 import subprocess
@@ -9,31 +9,11 @@ import csv
 
 try:
     import qtawesome as qta
-except Exception:
+except ImportError:
     qta = None
 
 from modules.security.shares import list_local_shares
-
-
-class WorkerSignals(QObject):
-    finished = Signal(object)
-
-
-class FuncWorker(QRunnable):
-    def __init__(self, fn, *args, **kwargs):
-        super().__init__()
-        self.fn = fn
-        self.args = args
-        self.kwargs = kwargs
-        self.signals = WorkerSignals()
-
-    @Slot()
-    def run(self):
-        try:
-            res = self.fn(*self.args, **self.kwargs)
-        except Exception as e:
-            res = e
-        self.signals.finished.emit(res)
+from ui.workers import FuncWorker
 
 
 class SharesFilterProxy(QSortFilterProxyModel):
@@ -96,6 +76,7 @@ class SharesView(QWidget):
 
         self.view.setModel(self.proxy)
         self.view.setSortingEnabled(True)
+        self.view.setAlternatingRowColors(True)
         header = self.view.horizontalHeader()
         for col in range(self.model.columnCount() - 1):
             header.setSectionResizeMode(col, QHeaderView.ResizeToContents)

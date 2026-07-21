@@ -2,32 +2,71 @@
 __pycache__/
 *.py[cod]
 *$py.class
+*.pyo
 
 # Distribution / packaging
 dist/
 build/
 *.egg-info/
+*.egg
+wheels/
+pip-wheel-metadata/
 
-# PyInstaller
-*.spec
-!system_manager.spec
+# PyInstaller — ignore generated artifacts; keep the committed recipe
+# (system_manager.spec is the canonical onedir recipe, invoked by build.py).
+# Do NOT ignore *.spec globally: that would block committing the recipe.
+*.spec.bak
+*.manifest
 
 # Virtual env
 venv/
 .venv/
 .venv*/
 env/
+ENV/
+
+# Secrets / local credentials (never commit)
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+*_credentials*
+*_token*
+*token*.json
+proxmox_connections.json
+secrets/
+.secrets/
 
 # Test artifacts
 .pytest_cache/
 .coverage
+.coverage.*
 htmlcov/
+.tox/
+.nox/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
 
 # Logs
 logs/
 *.log
 
+# Local user data accidentally created in-repo
+.system_manager/
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
 # OS files
 .DS_Store
 Thumbs.db
+desktop.ini

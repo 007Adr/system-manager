@@ -46,6 +46,7 @@ class LatencyView(QWidget):
         # stats table with Action column
         self.stats_table = QTableWidget(0, 5)
         self.stats_table.setHorizontalHeaderLabels(['Cible', 'Moyenne (ms)', 'Jitter (ms)', 'Perte (%)', 'Action'])
+        self.stats_table.setAlternatingRowColors(True)
         layout.addWidget(QLabel('<i>Statistiques par cible</i>'))
         layout.addWidget(self.stats_table, stretch=1)
 

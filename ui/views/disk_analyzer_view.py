@@ -1,184 +1,220 @@
-"""Disk Analyzer View: deep scan of disk space with interactive file browser."""
-from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget, QTableWidgetItem,
-    QFileDialog, QHeaderView, QProgressBar, QMenu, QApplication, QMessageBox
-)
-from PySide6.QtCore import QTimer, Qt, QRunnable, Slot, QObject, Signal, QThreadPool, QPoint, QDateTime
-from PySide6.QtGui import QAction
+"""Disk Analyzer View: interactive hierarchical file-system browser.
+
+Replaces the previous flat "top N files" QTableWidget with a QTreeView
+backed by QFileSystemModel. QFileSystemModel already populates
+directories lazily/asynchronously under the hood (it never blocks the UI
+thread — children are fetched on expand via Qt's own background I/O), so
+folders unfold on demand exactly as requested: Parent -> Sous-dossiers ->
+Fichiers, without any extra worker plumbing needed for browsing itself.
+
+A custom QStyledItemDelegate paints a colored progress bar directly in
+the "Taille" column, sized relative to the largest sibling at the same
+tree depth, giving an immediate visual sense of which files/folders are
+consuming the most space in the current directory.
+"""
+from __future__ import annotations
+
 import os
 import platform
 import subprocess
-from datetime import datetime
+from typing import Dict, Optional
 
-from modules.storage.scanner import DiskScanner, format_size
+from PySide6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFileDialog,
+    QTreeView, QFileSystemModel, QStyledItemDelegate,
+    QStyle, QMenu, QMessageBox, QHeaderView
+)
+from PySide6.QtCore import Qt, QPoint, QModelIndex, QPersistentModelIndex
+from PySide6.QtGui import QColor, QPainter
+
+from core.logging_config import get_logger
+from ui.widgets.context_actions import add_copy_action
+
+logger = get_logger(__name__)
+
+_SIZE_COLUMN = 1  # QFileSystemModel's fixed column layout: Name, Size, Type, Date Modified
 
 
-class WorkerSignals(QObject):
-    finished = Signal(object)  # result or exception
-    progress = Signal(str)      # progress message
+def _color_for_ratio(ratio: float) -> QColor:
+    """Green -> amber -> red gradient as a file/folder approaches the size
+    of the largest sibling in its directory (mirrors the storage-usage
+    color coding used elsewhere in the app)."""
+    if ratio > 0.8:
+        return QColor('#F87171')
+    if ratio > 0.4:
+        return QColor('#FBBF24')
+    return QColor('#34D399')
 
 
-class ScanWorker(QRunnable):
-    """Background worker for disk scanning."""
-    def __init__(self, path: str, max_results: int = 100):
-        super().__init__()
-        self.path = path
-        self.max_results = max_results
-        self.signals = WorkerSignals()
-        self.scanner = DiskScanner(max_results=max_results)
+class SizeBarDelegate(QStyledItemDelegate):
+    """Paints a native progress-bar (QStyle.CE_ProgressBar) in the Size
+    column, filled proportionally to ``size / max_sibling_size``."""
 
-    @Slot()
-    def run(self):
-        try:
-            self.signals.progress.emit(f"Scan en cours: {self.path}")
-            files, total_size = self.scanner.scan_directory(self.path)
-            result = {
-                'files': files,
-                'total_size': total_size,
-                'path': self.path,
-                'error': None
-            }
-        except Exception as e:
-            result = {
-                'files': [],
-                'total_size': 0,
-                'path': self.path,
-                'error': str(e)
-            }
-        self.signals.finished.emit(result)
+    def __init__(self, fs_model: QFileSystemModel, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.fs_model = fs_model
+        self._sibling_max_cache: Dict[QPersistentModelIndex, int] = {}
 
-    def stop(self):
-        self.scanner.request_stop()
+    def invalidate_cache(self) -> None:
+        self._sibling_max_cache.clear()
+
+    def _max_sibling_size(self, parent_index: QModelIndex) -> int:
+        key = QPersistentModelIndex(parent_index)
+        cached = self._sibling_max_cache.get(key)
+        if cached is not None:
+            return cached
+        max_size = 0
+        row_count = self.fs_model.rowCount(parent_index)
+        for row in range(row_count):
+            idx = self.fs_model.index(row, 0, parent_index)
+            size = self.fs_model.size(idx)
+            if size > max_size:
+                max_size = size
+        self._sibling_max_cache[key] = max_size
+        return max_size
+
+    def paint(self, painter, option, index: QModelIndex) -> None:
+        if index.column() != _SIZE_COLUMN or self.fs_model.isDir(index):
+            super().paint(painter, option, index)
+            return
+
+        size = self.fs_model.size(index)
+        max_size = self._max_sibling_size(index.parent())
+        ratio = min(1.0, size / max_size) if max_size > 0 and size > 0 else 0.0
+        text = str(self.fs_model.data(index, Qt.DisplayRole) or '')
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        # Manual painting (instead of style.drawControl(CE_ProgressBar, ...))
+        # is required because the app's global QSS "QProgressBar { color: ... }"
+        # rule is intercepted by QStyleSheetStyle and forces a single fixed
+        # text color regardless of the bar's fill color or the active theme.
+        if option.state & QStyle.State_Selected:
+            painter.fillRect(option.rect, option.palette.highlight())
+
+        bar_rect = option.rect.adjusted(3, 5, -3, -5)
+        radius = min(6.0, bar_rect.height() / 2)
+
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 25))
+        painter.drawRoundedRect(bar_rect, radius, radius)
+
+        if ratio > 0.0:
+            fill_width = max(1, int(bar_rect.width() * ratio))
+            fill_rect = bar_rect.adjusted(0, 0, fill_width - bar_rect.width(), 0)
+            painter.setBrush(_color_for_ratio(ratio))
+            painter.drawRoundedRect(fill_rect, radius, radius)
+
+        self._draw_outlined_text(painter, bar_rect, text)
+
+        painter.restore()
+
+    @staticmethod
+    def _draw_outlined_text(painter, rect, text: str) -> None:
+        """Draws ``text`` centered in ``rect`` using a dark-silhouette +
+        near-white fill technique, so it stays legible over any bar color
+        (green/amber/red fill or neutral track) and in both light and dark
+        themes, without relying on QStyle/QSS text-color rules."""
+        if not text:
+            return
+        outline_color = QColor(0, 0, 0, 200)
+        fill_color = QColor(245, 245, 245)
+
+        painter.setPen(outline_color)
+        for dx, dy in ((-1, -1), (0, -1), (1, -1),
+                       (-1, 0), (1, 0),
+                       (-1, 1), (0, 1), (1, 1)):
+            painter.drawText(rect.translated(dx, dy), Qt.AlignCenter, text)
+
+        painter.setPen(fill_color)
+        painter.drawText(rect, Qt.AlignCenter, text)
+
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        size.setHeight(max(size.height(), 22))
+        return size
 
 
 class DiskAnalyzerView(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         layout = QVBoxLayout(self)
 
-        # Header
-        header = QLabel('<b>Analyseur d\'Espace Disque</b>')
+        header = QLabel('<b>Analyseur d\'Espace Disque — Explorateur hiérarchique</b>')
         layout.addWidget(header)
 
-        # Control row: folder selection + button
         ctrl_row = QHBoxLayout()
-        self.folder_btn = QPushButton('Sélectionner un dossier')
+        self.folder_btn = QPushButton('Sélectionner un dossier racine')
         self.folder_btn.clicked.connect(self._on_select_folder)
-        self.path_label = QLabel('Aucun dossier sélectionné')
+        self.path_label = QLabel('Aucun dossier sélectionné (racine du système par défaut)')
         ctrl_row.addWidget(QLabel('Dossier:'))
         ctrl_row.addWidget(self.path_label)
         ctrl_row.addStretch()
         ctrl_row.addWidget(self.folder_btn)
         layout.addLayout(ctrl_row)
 
-        # Progress bar
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setMaximum(0)  # indeterminate
-        self.progress_bar.setVisible(False)
-        layout.addWidget(self.progress_bar)
-
-        # Status label
-        self.status_label = QLabel('Prêt')
+        self.status_label = QLabel(
+            'Dépliez un dossier pour charger son contenu (chargement paresseux, sans jamais geler l\'UI).'
+        )
+        self.status_label.setStyleSheet('color: #94A3B8;')
         layout.addWidget(self.status_label)
 
-        # Results table
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(['Nom du fichier', 'Chemin', 'Taille', 'Modifié'])
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        self.table.setSortingEnabled(True)
-        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.table.customContextMenuRequested.connect(self._on_table_context_menu)
-        layout.addWidget(self.table)
+        self.fs_model = QFileSystemModel(self)
+        self.fs_model.setRootPath('')
+        self.fs_model.setReadOnly(True)
+        self.fs_model.directoryLoaded.connect(self._on_directory_loaded)
 
-        # Summary row
-        self.summary_label = QLabel('Total: -- | Fichiers: --')
-        layout.addWidget(self.summary_label)
+        self.tree = QTreeView()
+        self.tree.setModel(self.fs_model)
+        self.tree.setSortingEnabled(True)
+        self.tree.sortByColumn(0, Qt.AscendingOrder)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setAnimated(True)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._on_context_menu)
 
-        self.pool = QThreadPool.globalInstance()
-        self._current_worker: QRunnable = None
-        self._current_path = None
+        self._delegate = SizeBarDelegate(self.fs_model, self.tree)
+        self.tree.setItemDelegateForColumn(_SIZE_COLUMN, self._delegate)
 
-    def _on_select_folder(self):
+        header_view = self.tree.header()
+        header_view.setSectionResizeMode(0, QHeaderView.Stretch)
+        header_view.setSectionResizeMode(1, QHeaderView.Fixed)
+        header_view.resizeSection(1, 170)
+        header_view.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header_view.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+
+        layout.addWidget(self.tree)
+
+        # Start rooted at the user's home directory: useful by default,
+        # cheap to list, and avoids enumerating an entire drive up front.
+        home = os.path.expanduser('~')
+        self._set_root(home if os.path.isdir(home) else os.path.abspath(os.sep))
+
+    def _set_root(self, path: str) -> None:
+        self.path_label.setText(path)
+        root_index = self.fs_model.setRootPath(path)
+        self.tree.setRootIndex(root_index)
+        self._delegate.invalidate_cache()
+
+    def _on_select_folder(self) -> None:
         path = QFileDialog.getExistingDirectory(self, 'Sélectionner un dossier à analyser')
         if not path:
             return
-        self._scan_folder(path)
+        self._set_root(path)
 
-    def _scan_folder(self, path: str):
-        """Start scanning a folder."""
-        if self._current_worker is not None:
-            self._current_worker.stop()
+    def _on_directory_loaded(self, path: str) -> None:
+        # Sibling-size cache is only valid until new rows land, and a
+        # freshly loaded directory is exactly that case.
+        self._delegate.invalidate_cache()
+        self.status_label.setText(f'Chargé: {path}')
 
-        self._current_path = path
-        self.path_label.setText(path)
-        self.progress_bar.setVisible(True)
-        self.table.setRowCount(0)
-        self.status_label.setText('Scan en cours...')
-
-        worker = ScanWorker(path, max_results=100)
-        worker.signals.finished.connect(self._on_scan_complete)
-        worker.signals.progress.connect(lambda msg: self.status_label.setText(msg))
-        self._current_worker = worker
-        self.pool.start(worker)
-
-    def _on_scan_complete(self, result):
-        """Process scan results."""
-        self.progress_bar.setVisible(False)
-        self._current_worker = None
-
-        if result.get('error'):
-            self.status_label.setText(f"Erreur: {result['error']}")
-            QMessageBox.warning(self, 'Erreur', f"Erreur lors du scan:\n{result['error']}")
+    def _on_context_menu(self, pos: QPoint) -> None:
+        index = self.tree.indexAt(pos)
+        if not index.isValid():
             return
-
-        files = result.get('files', [])
-        total_size = result.get('total_size', 0)
-
-        # Populate table
-        self.table.setRowCount(len(files))
-        for row, f in enumerate(files):
-            name_item = QTableWidgetItem(f.name)
-            name_item.setFlags(name_item.flags() ^ Qt.ItemIsEditable)
-            path_item = QTableWidgetItem(f.path)
-            path_item.setFlags(path_item.flags() ^ Qt.ItemIsEditable)
-            size_str = format_size(f.size)
-            size_item = QTableWidgetItem(size_str)
-            size_item.setFlags(size_item.flags() ^ Qt.ItemIsEditable)
-            size_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            # Convert timestamp to readable date
-            try:
-                dt = datetime.fromtimestamp(f.mtime).strftime('%Y-%m-%d %H:%M:%S')
-            except Exception:
-                dt = 'N/A'
-            mtime_item = QTableWidgetItem(dt)
-            mtime_item.setFlags(mtime_item.flags() ^ Qt.ItemIsEditable)
-
-            self.table.setItem(row, 0, name_item)
-            self.table.setItem(row, 1, path_item)
-            self.table.setItem(row, 2, size_item)
-            self.table.setItem(row, 3, mtime_item)
-
-        # Summary
-        total_str = format_size(total_size)
-        self.summary_label.setText(f"Total: {total_str} | Fichiers analysés: {len(files)}")
-        self.status_label.setText(f"Scan terminé: {len(files)} fichiers trouvés")
-
-    def _on_table_context_menu(self, pos: QPoint):
-        """Right-click context menu on table rows."""
-        item = self.table.itemAt(pos)
-        if not item:
-            return
-
-        row = item.row()
-        path_item = self.table.item(row, 1)
-        if not path_item:
-            return
-
-        file_path = path_item.text()
+        file_path = self.fs_model.filePath(index)
 
         menu = QMenu(self)
         open_action = menu.addAction("Ouvrir l'emplacement")
@@ -186,22 +222,22 @@ class DiskAnalyzerView(QWidget):
         def do_open():
             try:
                 if platform.system().lower().startswith('win'):
-                    # Open Explorer and select the file
                     subprocess.run(['explorer', '/select,', file_path], check=False)
                 else:
-                    # Linux: open parent directory
-                    parent_dir = os.path.dirname(file_path)
-                    subprocess.run(['xdg-open', parent_dir], check=False)
-            except Exception as e:
-                QMessageBox.warning(self, 'Erreur', f"Impossible d'ouvrir: {e}")
+                    target = file_path if os.path.isdir(file_path) else os.path.dirname(file_path)
+                    subprocess.run(['xdg-open', target], check=False)
+            except OSError as exc:
+                logger.warning('Failed to open file location %s: %s', file_path, exc)
+                QMessageBox.warning(self, 'Erreur', f"Impossible d'ouvrir: {exc}")
 
         open_action.triggered.connect(do_open)
-        menu.exec_(self.table.viewport().mapToGlobal(pos))
+        # Path-based view (no IP available here): only the shared copy
+        # helper applies. Traceroute/Ping/Block IP are intentionally
+        # skipped for this view.
+        add_copy_action(menu, file_path, 'Copier le chemin', self)
+        menu.exec_(self.tree.viewport().mapToGlobal(pos))
 
-    def shutdown(self):
-        """Cancel any in-flight directory scan before the app closes."""
-        if self._current_worker is not None:
-            try:
-                self._current_worker.stop()
-            except Exception:
-                pass
+    def shutdown(self) -> None:
+        """QFileSystemModel's background directory watching stops cleanly
+        with the model itself; nothing else to explicitly tear down."""
+        pass

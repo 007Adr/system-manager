@@ -1,23 +1,29 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller build recipe for System Manager.
+"""PyInstaller build recipe for System Manager (Windows release).
 
 Build with:
-    pyinstaller system_manager.spec
-or (equivalent, with extra sanity checks and automatic icon conversion):
     python build.py
+or:
+    pyinstaller --noconfirm system_manager.spec
 
-Produces a single-file, windowed (no console window) executable that
-bundles:
-  - The Qt runtime (PySide6) and pyqtgraph.
-  - qtawesome's font/data files (icon glyphs), which PyInstaller does not
-    pick up automatically since they are non-Python package data.
-  - ui/styles/*.qss stylesheets, loaded from disk at runtime by
-    ui/styles/theme_manager.py (also non-Python data).
-  - resources/icons/* (application / tray icon).
+Mode: **onedir** (folder ``dist/SystemManager/`` containing
+``SystemManager.exe`` + ``_internal/``). Chosen over onefile because a
+PySide6 SOC app pulls Qt plugins, pyqtgraph, qtawesome fonts, scapy,
+paramiko, reportlab, etc. — onedir starts faster, fails more clearly when
+a DLL is missing, and avoids multi-minute cold extract to a temp dir.
+
+Windowed: ``console=False`` (no black console window).
+
+SQLite: NOT bundled. ``core/database.py`` creates ``telemetry.sqlite3``
+on first run under ``~/.system_manager/`` via ``core/paths.py``.
 """
 import os
 
-from PyInstaller.utils.hooks import collect_data_files
+from PyInstaller.utils.hooks import (
+    collect_data_files,
+    collect_submodules,
+    copy_metadata,
+)
 
 block_cipher = None
 
@@ -41,21 +47,75 @@ def _collect_dir(src_dir: str, dest_dir: str):
 
 
 datas = []
+# Stylesheets loaded from disk by ui/styles/theme_manager.py
 datas += _collect_dir(os.path.join('ui', 'styles'), os.path.join('ui', 'styles'))
+# Application / tray icons (optional; tray falls back to a drawn badge)
 datas += _collect_dir(os.path.join('resources', 'icons'), os.path.join('resources', 'icons'))
 datas += _collect_dir(os.path.join('resources', 'images'), os.path.join('resources', 'images'))
+# Non-Python package data that PyInstaller does not always auto-detect
 datas += collect_data_files('qtawesome')
 datas += collect_data_files('pyqtgraph')
+# reportlab needs its fonts / AFM metrics at runtime
+try:
+    datas += collect_data_files('reportlab')
+except Exception:
+    pass
+# Package metadata helps importlib.metadata / version probes
+for _pkg in ('qtawesome', 'keyring', 'pydantic', 'psutil', 'reportlab'):
+    try:
+        datas += copy_metadata(_pkg)
+    except Exception:
+        pass
 
 hidden_imports = [
+    # Qt / UI
+    'PySide6.QtSvg',
+    'PySide6.QtXml',
+    'PySide6.QtPrintSupport',
+    'PySide6.QtNetwork',
     'pyqtgraph',
     'pyqtgraph.graphicsItems',
     'pyqtgraph.widgets',
     'qtawesome',
-    'PySide6.QtSvg',
-    'PySide6.QtXml',
-    'PySide6.QtPrintSupport',
+    # Core runtime deps (requirements.txt)
+    'psutil',
+    'pydantic',
+    'pydantic_core',
+    'keyring',
+    'proxmoxer',
+    'requests',
+    'paramiko',
+    'scapy',
+    'reportlab',
+    'reportlab.pdfgen',
+    'reportlab.lib',
+    # Common transitive / lazy imports
+    'cryptography',
+    'nacl',
+    'bcrypt',
+    'cffi',
+    'urllib3',
+    'certifi',
+    'charset_normalizer',
+    'idna',
 ]
+
+# keyring selects an OS backend at runtime — force Windows backends in
+try:
+    hidden_imports += collect_submodules('keyring.backends')
+except Exception:
+    hidden_imports += [
+        'keyring.backends.Windows',
+        'keyring.backends.chainer',
+        'keyring.backends.fail',
+        'keyring.backends.null',
+    ]
+
+# scapy layers are imported dynamically
+try:
+    hidden_imports += collect_submodules('scapy.layers')
+except Exception:
+    pass
 
 _icon_ico = os.path.join(ROOT, 'resources', 'icons', 'app_icon.ico')
 _icon_png = os.path.join(ROOT, 'resources', 'icons', 'app_icon.png')
@@ -85,22 +145,29 @@ pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='SystemManager',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
-    console=False,                    # hide the console window on Windows
+    upx=False,
+    console=False,  # windowed GUI — no console
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
     icon=icon_path,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name='SystemManager',
 )

@@ -2,37 +2,18 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QTableWidget, QTableWidgetItem, QLabel,
     QPushButton, QHBoxLayout, QHeaderView, QStyledItemDelegate
 )
-from PySide6.QtCore import Qt, QRunnable, Slot, QObject, Signal, QThreadPool, QSize
+from PySide6.QtCore import Qt, QThreadPool, QSize
 from PySide6.QtGui import QPainter, QColor, QFontMetrics
 
 try:
     import qtawesome as qta
-except Exception:
+except ImportError:
     qta = None
 
 from modules.storage.disk_manager import list_disks
-
-
-class WorkerSignals(QObject):
-    finished = Signal(object)
-
-
-class FuncWorker(QRunnable):
-    def __init__(self, fn, *args, **kwargs):
-        super().__init__()
-        self.fn = fn
-        self.args = args
-        self.kwargs = kwargs
-        self.signals = WorkerSignals()
-
-    @Slot()
-    def run(self):
-        result = None
-        try:
-            result = self.fn(*self.args, **self.kwargs)
-        except Exception as e:
-            result = e
-        self.signals.finished.emit(result)
+from modules.storage.smart import get_all_smart_health
+from ui.widgets.badge import make_badge_cell
+from ui.workers import FuncWorker
 
 
 class UsageDelegate(QStyledItemDelegate):
@@ -159,6 +140,7 @@ class StorageWidget(QWidget):
         for col in range(self.table.columnCount() - 1):
             header.setSectionResizeMode(col, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(self.table.columnCount() - 1, QHeaderView.Stretch)
+        self.table.setAlternatingRowColors(True)
 
         # Install delegate for Usage column (index 4)
         self.usage_delegate = UsageDelegate(self.table)
@@ -247,3 +229,120 @@ class StorageWidget(QWidget):
         # Optionally, refresh header geometry
         self.table.resizeRowsToContents()
         self.table.viewport().update()
+
+
+class SmartHealthWidget(QWidget):
+    """Per-disk S.M.A.R.T. health section: a "Vérifier" button dispatches
+    `modules.storage.smart.get_all_smart_health()` via `FuncWorker` (SMART
+    queries can spin up disks and take a moment, so this never runs on the
+    GUI thread), then renders a status badge (reusing `ui.widgets.badge`),
+    temperature and power-on hours per device.
+
+    When `smartctl` (smartmontools) isn't installed or SMART access needs
+    elevation, `get_all_smart_health()` degrades gracefully rather than
+    raising, so this widget shows a calm informational message instead of
+    looking like an error/crash.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+
+        header_row = QHBoxLayout()
+        self.header = QLabel('<b>Santé S.M.A.R.T.</b>')
+        header_row.addWidget(self.header)
+        header_row.addStretch()
+        self.check_btn = QPushButton('Vérifier')
+        self.check_btn.clicked.connect(self.run_check)
+        header_row.addWidget(self.check_btn)
+        layout.addLayout(header_row)
+
+        self.info_label = QLabel(
+            "Installez smartmontools pour activer le diagnostic S.M.A.R.T. "
+            "(l'accès aux disques nécessite généralement des droits administrateur)."
+        )
+        self.info_label.setWordWrap(True)
+        self.info_label.setStyleSheet('color: #94a3b8; font-style: italic;')
+        layout.addWidget(self.info_label)
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels([
+            'Périphérique', 'État', 'Température', "Heures d'activité", 'Détails'
+        ])
+        header = self.table.horizontalHeader()
+        for col in range(self.table.columnCount() - 1):
+            header.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(self.table.columnCount() - 1, QHeaderView.Stretch)
+        self.table.setAlternatingRowColors(True)
+        self.table.setVisible(False)
+        layout.addWidget(self.table)
+
+        self.pool = QThreadPool.globalInstance()
+
+    def run_check(self):
+        self.check_btn.setEnabled(False)
+        self.check_btn.setText('Vérification…')
+        worker = FuncWorker(get_all_smart_health)
+        worker.signals.finished.connect(self.on_checked)
+        self.pool.start(worker)
+
+    def on_checked(self, result):
+        self.check_btn.setEnabled(True)
+        self.check_btn.setText('Vérifier')
+
+        if isinstance(result, Exception):
+            self.table.setVisible(False)
+            self.info_label.setText(f"Impossible d'exécuter le diagnostic S.M.A.R.T. : {result}")
+            self.info_label.setVisible(True)
+            return
+
+        results = result or []
+        if not results:
+            self.table.setRowCount(0)
+            self.table.setVisible(False)
+            self.info_label.setText(
+                "Installez smartmontools pour activer le diagnostic S.M.A.R.T. "
+                "(aucun périphérique compatible détecté, ou « smartctl » est introuvable)."
+            )
+            self.info_label.setVisible(True)
+            return
+
+        self.info_label.setVisible(False)
+        self.table.setVisible(True)
+        self.table.setRowCount(0)
+        for entry in results:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+
+            self.table.setItem(row, 0, QTableWidgetItem(str(entry.get('device', ''))))
+
+            health = entry.get('health', 'UNKNOWN')
+            error = entry.get('error')
+            if error:
+                badge_text, badge_kind = 'INDISPONIBLE', 'neutral'
+            elif health == 'PASSED':
+                badge_text, badge_kind = 'PASSÉ', 'success'
+            elif health == 'FAILED':
+                badge_text, badge_kind = 'ÉCHEC', 'danger'
+            else:
+                badge_text, badge_kind = 'INCONNU', 'neutral'
+            self.table.setCellWidget(row, 1, make_badge_cell(badge_text, badge_kind))
+
+            temp = entry.get('temperature_c')
+            temp_item = QTableWidgetItem(f"{temp} °C" if temp is not None else '—')
+            temp_item.setTextAlignment(Qt.AlignCenter)
+            self.table.setItem(row, 2, temp_item)
+
+            hours = entry.get('power_on_hours')
+            hours_item = QTableWidgetItem(f"{hours} h" if hours is not None else '—')
+            hours_item.setTextAlignment(Qt.AlignCenter)
+            self.table.setItem(row, 3, hours_item)
+
+            if error:
+                detail = error
+            else:
+                attr_count = len(entry.get('attributes') or [])
+                detail = f"{attr_count} attribut(s) SMART lus"
+            self.table.setItem(row, 4, QTableWidgetItem(detail))
+
+        self.table.resizeRowsToContents()

@@ -12,9 +12,14 @@ from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QFont
 from PySide6.QtWidgets import QSystemTrayIcon, QMenu, QApplication
 from PySide6.QtCore import Qt
 
+from core.paths import get_resource_path
+
 logger = logging.getLogger('system_manager.ui.tray')
 
 _ICON_CANDIDATES = (
+    get_resource_path('resources', 'icons', 'app_icon.png'),
+    get_resource_path('resources', 'icons', 'app_icon.ico'),
+    # Fallbacks when launched with cwd = project / onedir root
     os.path.join('resources', 'icons', 'app_icon.png'),
     os.path.join('resources', 'icons', 'app_icon.ico'),
 )

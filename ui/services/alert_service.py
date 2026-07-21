@@ -5,16 +5,16 @@ polls the more expensive share enumeration (spawns subprocess calls) on a
 slower QTimer via QThreadPool, so the UI thread is never blocked. Emits
 `alert_raised(AlertEvent)` for consumption by e.g. the tray manager.
 """
-import logging
-
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
 
+from core.database import get_database
+from core.logging_config import get_logger
 from modules.performance.metrics import _collector
 from modules.network.latency import get_default_monitor
 from modules.security.shares import list_local_shares
 from modules.system.alert_engine import AlertEngine
 
-logger = logging.getLogger('system_manager.ui.alerts')
+logger = get_logger(__name__)
 
 
 class _WorkerSignals(QObject):
@@ -79,9 +79,25 @@ class AlertService(QObject):
             latency_stats = get_default_monitor().get_all_stats()
             events = self.engine.evaluate(cpu_percent=metrics.cpu_percent, latency_stats=latency_stats)
             for event in events:
+                self._persist_event(event)
                 self.alert_raised.emit(event)
         except Exception:
             logger.exception('Alert fast-tick evaluation failed')
+
+    def _persist_event(self, event) -> None:
+        """Log the alert to the local SQLite telemetry store so it shows up
+        in the "Historique des Incidents" view later. Best-effort: a
+        persistence failure must never block the toast notification."""
+        try:
+            get_database().log_incident(
+                category=event.category,
+                level=event.level.value,
+                title=event.title,
+                message=event.message,
+                timestamp=event.timestamp,
+            )
+        except Exception:
+            logger.exception('Failed to persist alert event to telemetry database')
 
     def _tick_shares(self):
         if self._shares_worker_running:
@@ -99,6 +115,7 @@ class AlertService(QObject):
         try:
             events = self.engine.check_shares(result)
             for event in events:
+                self._persist_event(event)
                 self.alert_raised.emit(event)
         except Exception:
             logger.exception('Alert shares-check evaluation failed')

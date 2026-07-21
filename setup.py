@@ -2,8 +2,8 @@ from setuptools import setup, find_packages
 
 setup(
     name='system-manager',
-    version='1.0.0',
-    description='Plateforme de monitoring reseau et systeme (Windows/Linux)',
+    version='2.0.0',
+    description='Plateforme de monitoring reseau et systeme (Windows/Linux) — God Mode',
     packages=find_packages(exclude=('tests', 'tests.*')),
     include_package_data=True,
     package_data={
