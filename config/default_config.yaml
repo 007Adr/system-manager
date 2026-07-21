@@ -1,0 +1,6 @@
+# Configuration par défaut
+app:
+  name: System Manager
+  theme: light
+  log_level: INFO
+  cache_ttl_seconds: 60

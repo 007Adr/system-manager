@@ -1,0 +1,183 @@
+/* Light theme — clean, modern flat look */
+
+QMainWindow, QDialog {
+    background-color: #f5f6f8;
+}
+
+QWidget {
+    color: #1e1e1e;
+    selection-background-color: #2f6fed;
+    selection-color: #ffffff;
+}
+
+QToolTip {
+    background-color: #ffffe1;
+    color: #1e1e1e;
+    border: 1px solid #d0d0d0;
+    padding: 4px;
+}
+
+/* --- Sidebar / navigation ------------------------------------------------ */
+QListWidget {
+    background-color: #ffffff;
+    border: none;
+    outline: none;
+    padding: 4px;
+}
+QListWidget::item {
+    padding: 8px 10px;
+    border-radius: 6px;
+    margin: 2px 0;
+}
+QListWidget::item:selected {
+    background-color: #2f6fed;
+    color: #ffffff;
+}
+QListWidget::item:hover:!selected {
+    background-color: #eef1f6;
+}
+
+/* --- Group boxes / cards -------------------------------------------------- */
+QGroupBox {
+    border: 1px solid #dde0e4;
+    border-radius: 8px;
+    margin-top: 10px;
+    padding-top: 10px;
+    font-weight: 600;
+    background-color: #ffffff;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 4px;
+    color: #40444a;
+}
+
+/* --- Buttons --------------------------------------------------------------- */
+QPushButton {
+    background-color: #ffffff;
+    border: 1px solid #d0d3d8;
+    border-radius: 6px;
+    padding: 6px 14px;
+}
+QPushButton:hover {
+    background-color: #eef3ff;
+    border-color: #2f6fed;
+}
+QPushButton:pressed {
+    background-color: #2f6fed;
+    color: #ffffff;
+}
+QPushButton:disabled {
+    color: #a3a6ab;
+    background-color: #f0f1f3;
+}
+
+/* --- Inputs ------------------------------------------------------------------ */
+QLineEdit, QSpinBox, QComboBox {
+    background-color: #ffffff;
+    border: 1px solid #d0d3d8;
+    border-radius: 6px;
+    padding: 4px 8px;
+}
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus {
+    border-color: #2f6fed;
+}
+
+/* --- Tables / trees --------------------------------------------------------- */
+QTableWidget, QTableView, QTreeView {
+    background-color: #ffffff;
+    alternate-background-color: #f4f6f9;
+    gridline-color: #e2e4e8;
+    border: 1px solid #e2e4e8;
+    border-radius: 6px;
+}
+QHeaderView::section {
+    background-color: #eef0f3;
+    color: #40444a;
+    padding: 6px;
+    border: none;
+    border-right: 1px solid #e2e4e8;
+    border-bottom: 1px solid #e2e4e8;
+}
+QTableWidget::item:selected, QTableView::item:selected {
+    background-color: #2f6fed;
+    color: #ffffff;
+}
+
+/* --- Tabs --------------------------------------------------------------------- */
+QTabWidget::pane {
+    border: 1px solid #e2e4e8;
+    border-radius: 6px;
+    top: -1px;
+}
+QTabBar::tab {
+    background-color: #eef0f3;
+    padding: 8px 16px;
+    border: 1px solid #e2e4e8;
+    border-bottom: none;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    margin-right: 2px;
+}
+QTabBar::tab:selected {
+    background-color: #2f6fed;
+    color: #ffffff;
+}
+QTabBar::tab:hover:!selected {
+    background-color: #dde6fb;
+}
+
+/* --- Progress bars ------------------------------------------------------------ */
+QProgressBar {
+    background-color: #eef0f3;
+    border: 1px solid #e2e4e8;
+    border-radius: 6px;
+    text-align: center;
+    color: #1e1e1e;
+}
+QProgressBar::chunk {
+    border-radius: 6px;
+    background-color: #2f6fed;
+}
+
+/* --- Scrollbars ---------------------------------------------------------------- */
+QScrollBar:vertical, QScrollBar:horizontal {
+    background: #f5f6f8;
+    border: none;
+    margin: 0;
+}
+QScrollBar:vertical { width: 10px; }
+QScrollBar:horizontal { height: 10px; }
+QScrollBar::handle {
+    background: #c7cad0;
+    border-radius: 5px;
+}
+QScrollBar::handle:hover {
+    background: #aeb2b9;
+}
+QScrollBar::add-line, QScrollBar::sub-line {
+    height: 0; width: 0;
+}
+
+/* --- Status / menu bar ---------------------------------------------------------- */
+QStatusBar {
+    background-color: #ffffff;
+    border-top: 1px solid #e2e4e8;
+}
+QMenuBar {
+    background-color: #f5f6f8;
+    border-bottom: 1px solid #e2e4e8;
+}
+QMenuBar::item:selected {
+    background-color: #2f6fed;
+    color: #ffffff;
+}
+QMenu {
+    background-color: #ffffff;
+    border: 1px solid #e2e4e8;
+}
+QMenu::item:selected {
+    background-color: #2f6fed;
+    color: #ffffff;
+}

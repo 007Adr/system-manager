@@ -1,0 +1,8 @@
+# Runtime dependencies for System Manager
+# Install with: pip install -r requirements.txt
+
+PySide6>=6.5,<7        # Qt6 bindings: UI framework
+pyqtgraph>=0.13.5       # Real-time plots (Performance / Latence views)
+qtawesome>=1.3.0        # Font Awesome icons in the UI (optional at runtime, degrades gracefully)
+psutil>=5.9.5           # Cross-platform system/process/network metrics
+pydantic>=2.0,<3        # Config schema validation (config/schema.py, core/app_core.py)

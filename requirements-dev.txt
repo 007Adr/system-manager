@@ -1,0 +1,8 @@
+# Development / build-only dependencies
+# Install with: pip install -r requirements.txt -r requirements-dev.txt
+
+-r requirements.txt
+
+pytest>=7.2             # Test suite (tests/)
+pyinstaller>=6.6        # Standalone executable build (see build.py)
+pillow>=10.0            # Icon conversion (PNG -> ICO) used by build.py

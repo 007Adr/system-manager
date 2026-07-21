@@ -1,0 +1,4 @@
+/* Global stylesheet placeholder */
+QWidget {
+    font-family: 'Segoe UI', Arial, sans-serif;
+}
