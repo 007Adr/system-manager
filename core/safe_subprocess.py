@@ -33,6 +33,41 @@ def _no_window_flags() -> int:
     return 0
 
 
+_NO_WINDOW_PATCH_INSTALLED = False
+
+
+def install_no_window_patch() -> None:
+    """Monkey-patch ``subprocess.run`` / ``Popen`` so every child process on
+    Windows inherits ``CREATE_NO_WINDOW``.
+
+    Required for the windowed (no-console) PyInstaller build: otherwise every
+    ``powershell`` / ``ping`` / ``arp`` call flashes a visible console. Safe
+    to call multiple times; idempotent. No-op on non-Windows.
+    """
+    global _NO_WINDOW_PATCH_INSTALLED
+    if _NO_WINDOW_PATCH_INSTALLED or not sys.platform.startswith('win'):
+        return
+    flags = _no_window_flags()
+    if not flags:
+        return
+
+    _orig_run = subprocess.run
+    _orig_popen = subprocess.Popen
+
+    def _run(*args, **kwargs):
+        kwargs['creationflags'] = int(kwargs.get('creationflags') or 0) | flags
+        return _orig_run(*args, **kwargs)
+
+    def _popen(*args, **kwargs):
+        kwargs['creationflags'] = int(kwargs.get('creationflags') or 0) | flags
+        return _orig_popen(*args, **kwargs)
+
+    subprocess.run = _run  # type: ignore[assignment]
+    subprocess.Popen = _popen  # type: ignore[misc]
+    _NO_WINDOW_PATCH_INSTALLED = True
+    logger.info('Installed Windows CREATE_NO_WINDOW subprocess patch')
+
+
 def validate_ip(ip: str) -> str:
     """Validate ``ip`` as an IPv4 or IPv6 address and return its normalized
     string form.

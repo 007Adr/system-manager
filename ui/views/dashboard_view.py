@@ -36,10 +36,14 @@ class DashboardCard(QGroupBox):
     and a slightly lighter border instead of a QGraphicsDropShadowEffect:
     nesting a QGraphicsEffect on a card inside a view that itself gets a
     QGraphicsOpacityEffect during the tab-switch fade (see
-    MainWindow._transition_to) causes Qt to render the whole subtree blank."""
+    MainWindow._transition_to) causes Qt to render the whole subtree blank.
+
+    IMPORTANT: the body layout is stored as ``_body`` — never as ``self.layout``,
+    which would shadow ``QWidget.layout()`` and break subsequent ``setLayout`` /
+    layout introspection (empty cards)."""
     def __init__(self, title: str, parent: Optional[QWidget] = None):
         super().__init__(title, parent)
-        self.layout = QVBoxLayout(self)
+        self._body = QVBoxLayout(self)
         self.setStyleSheet("""
             QGroupBox {
                 border: 1px solid #334155;
@@ -61,10 +65,10 @@ class DashboardCard(QGroupBox):
         """)
 
     def add_widget(self, widget):
-        self.layout.addWidget(widget)
+        self._body.addWidget(widget)
 
     def add_layout(self, layout):
-        self.layout.addLayout(layout)
+        self._body.addLayout(layout)
 
 
 class KpiCard(QFrame):
@@ -209,53 +213,45 @@ class DashboardView(QWidget):
 
         # Performance Card — rolling 60s CPU/RAM charts instead of static bars
         self.perf_card = DashboardCard("Performance (60s)")
-        self.perf_layout = QVBoxLayout()
         self.cpu_label = QLabel("CPU: --")
         self.cpu_chart = _MiniHistoryChart(color=(34, 211, 238), y_max=100.0)   # neon cyan
         self.ram_label = QLabel("RAM: --")
         self.ram_chart = _MiniHistoryChart(color=(232, 65, 214), y_max=100.0)   # neon magenta
-        self.perf_layout.addWidget(self.cpu_label)
-        self.perf_layout.addWidget(self.cpu_chart)
-        self.perf_layout.addWidget(self.ram_label)
-        self.perf_layout.addWidget(self.ram_chart)
-        self.perf_card.setLayout(self.perf_layout)
+        self.perf_card.add_widget(self.cpu_label)
+        self.perf_card.add_widget(self.cpu_chart)
+        self.perf_card.add_widget(self.ram_label)
+        self.perf_card.add_widget(self.ram_chart)
         grid.addWidget(self.perf_card, 0, 0)
 
         # Network Card — rolling latency chart
         self.net_card = DashboardCard("Réseau (60s)")
-        self.net_layout = QVBoxLayout()
         self.latency_label = QLabel("Latence (8.8.8.8): -- ms")
         self.latency_chart = _MiniHistoryChart(color=(57, 255, 140), y_max=None)  # neon green
         self.latency_status = QLabel("Statut: N/A")
-        self.net_layout.addWidget(self.latency_label)
-        self.net_layout.addWidget(self.latency_chart)
-        self.net_layout.addWidget(self.latency_status)
-        self.net_card.setLayout(self.net_layout)
+        self.net_card.add_widget(self.latency_label)
+        self.net_card.add_widget(self.latency_chart)
+        self.net_card.add_widget(self.latency_status)
         grid.addWidget(self.net_card, 0, 1)
 
         # Security Card — posture factors + public shares count (the score
         # itself now headlines the KPI banner above)
         self.sec_card = DashboardCard("Détails Sécurité")
-        self.sec_layout = QVBoxLayout()
         self.posture_factors_label = QLabel("En attente de l'analyse...")
         self.posture_factors_label.setWordWrap(True)
         self.shares_label = QLabel("Partages publics: --")
-        self.sec_layout.addWidget(self.shares_label)
-        self.sec_layout.addWidget(self.posture_factors_label)
-        self.sec_layout.addStretch()
-        self.sec_card.setLayout(self.sec_layout)
+        self.sec_card.add_widget(self.shares_label)
+        self.sec_card.add_widget(self.posture_factors_label)
+        self.sec_card._body.addStretch()
         grid.addWidget(self.sec_card, 0, 2)
 
         # Storage Card
         self.storage_card = DashboardCard("Stockage")
-        self.storage_layout = QVBoxLayout()
         self.storage_label = QLabel("Espace utilisé: --")
         self.storage_bar = QProgressBar()
         self.storage_bar.setMaximum(100)
-        self.storage_layout.addWidget(self.storage_label)
-        self.storage_layout.addWidget(self.storage_bar)
-        self.storage_layout.addStretch()
-        self.storage_card.setLayout(self.storage_layout)
+        self.storage_card.add_widget(self.storage_label)
+        self.storage_card.add_widget(self.storage_bar)
+        self.storage_card._body.addStretch()
         grid.addWidget(self.storage_card, 0, 3)
 
         grid.setRowStretch(0, 1)
