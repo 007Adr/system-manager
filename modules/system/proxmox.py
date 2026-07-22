@@ -105,7 +105,13 @@ def _get_client(host: str, user: str, token_name: str, token_value: str, verify_
     """Build a ``ProxmoxAPI`` client. Raises the raw underlying exception
     on failure; callers are responsible for translating it via
     :func:`_friendly_error`."""
-    from proxmoxer import ProxmoxAPI
+    try:
+        from proxmoxer import ProxmoxAPI
+    except ImportError as e:
+        raise ImportError(
+            "Le paquet 'proxmoxer' n'est pas installé (ou incomplet dans le build). "
+            f"Détail: {e}"
+        ) from e
 
     if verify_ssl is False:
         _disable_insecure_warning()
@@ -130,8 +136,8 @@ def test_connection(host: str, user: str, token_name: str, token_value: str, ver
         client = _get_client(host, user, token_name, token_value, verify_ssl)
         client.version.get()
         return True
-    except ImportError:
-        logger.error("Le paquet 'proxmoxer' n'est pas installé.")
+    except ImportError as e:
+        logger.error("Proxmoxer indisponible: %s", e)
         return False
     except Exception as e:
         logger.info('Proxmox test_connection failed for host=%s: %s', host, _friendly_error(e, host))
@@ -148,8 +154,8 @@ def list_nodes(host: str, user: str, token_name: str, token_value: str, verify_s
     try:
         client = _get_client(host, user, token_name, token_value, verify_ssl)
         raw_nodes = client.nodes.get()
-    except ImportError:
-        return [{'error': "Le paquet 'proxmoxer' n'est pas installé."}]
+    except ImportError as e:
+        return [{'error': f"Le paquet 'proxmoxer' n'est pas installé (ou incomplet dans le build) : {e}"}]
     except Exception as e:
         return [{'error': _friendly_error(e, host)}]
 
@@ -185,8 +191,8 @@ def list_vms(host: str, user: str, token_name: str, token_value: str, node: str,
         node_api = client.nodes(node)
         raw_qemu = node_api.qemu.get()
         raw_lxc = node_api.lxc.get()
-    except ImportError:
-        return [{'error': "Le paquet 'proxmoxer' n'est pas installé."}]
+    except ImportError as e:
+        return [{'error': f"Le paquet 'proxmoxer' n'est pas installé (ou incomplet dans le build) : {e}"}]
     except Exception as e:
         return [{'error': _friendly_error(e, host)}]
 
@@ -244,8 +250,8 @@ def vm_action(
             'message': f"Action '{action}' envoyée avec succès pour {vm_type} {vmid}.",
             'task_id': result,
         }
-    except ImportError:
-        return {'success': False, 'error': "Le paquet 'proxmoxer' n'est pas installé."}
+    except ImportError as e:
+        return {'success': False, 'error': f"Le paquet 'proxmoxer' n'est pas installé (ou incomplet dans le build) : {e}"}
     except Exception as e:
         logger.info('Proxmox vm_action %s on %s %s failed: %s', action, vm_type, vmid, e)
         return {'success': False, 'error': _friendly_error(e, host)}

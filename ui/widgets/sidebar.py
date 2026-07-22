@@ -62,6 +62,7 @@ class Sidebar(QWidget):
             self.list.addItem(item)
 
         add_item("Dashboard", "dashboard", "fa.home" if qta else None)
+        add_item("Command Center", "command_center", "fa5s.project-diagram" if qta else None)
         add_item("Stockage", "storage", "fa.hdd" if qta else None)
         add_item("Réseau", "network", "fa.network-wired" if qta else None)
         add_item("Routage", "routing", "fa.exchange-alt" if qta else None)
@@ -70,7 +71,9 @@ class Sidebar(QWidget):
         add_item("Hyperviseur", "hypervisor", "fa5s.server" if qta else None)
         add_item("Performances", "performance", "fa.tachometer" if qta else None)
         add_item("Historique", "incidents", "fa.history" if qta else None)
-        add_item("Déploiement SSH", "deployment", "fa5s.terminal" if qta else None)
+        add_item("Automatisation SSH (Batch)", "deployment", "fa5s.terminal" if qta else None)
+        add_item("Automatisation", "automation", "fa5s.cogs" if qta else None)
+        add_item("Copilote IA", "copilot", "fa5s.robot" if qta else None)
 
         # Select default
         if self.list.count():

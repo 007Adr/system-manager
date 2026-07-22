@@ -13,12 +13,13 @@ the golden "never block the UI" rule.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from core.logging_config import get_logger
 from core.paths import get_config_path
@@ -47,6 +48,40 @@ CREATE TABLE IF NOT EXISTS fim_baselines (
     last_checked TEXT,
     last_status TEXT
 );
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp REAL NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT,
+    details TEXT,
+    dry_run INTEGER NOT NULL DEFAULT 0,
+    success INTEGER NOT NULL DEFAULT 1,
+    message TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_audit_events_timestamp ON audit_events(timestamp DESC);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL,
+    cron_like TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_run REAL,
+    next_run REAL,
+    payload TEXT
+);
+
+CREATE TABLE IF NOT EXISTS job_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL,
+    started REAL NOT NULL,
+    finished REAL,
+    success INTEGER,
+    message TEXT,
+    FOREIGN KEY (job_id) REFERENCES jobs(id)
+);
+CREATE INDEX IF NOT EXISTS idx_job_runs_job_id ON job_runs(job_id);
 """
 
 
@@ -68,6 +103,40 @@ class FimBaselineRecord:
     baseline_at: str
     last_checked: Optional[str]
     last_status: Optional[str]
+
+
+@dataclass
+class AuditEventRecord:
+    id: int
+    timestamp: float
+    actor: str
+    action: str
+    target: str
+    details: str
+    dry_run: bool
+    success: bool
+    message: str
+
+
+@dataclass
+class JobRecord:
+    id: int
+    name: str
+    cron_like: Optional[str]
+    enabled: bool
+    last_run: Optional[float]
+    next_run: Optional[float]
+    payload: Optional[str]
+
+
+@dataclass
+class JobRunRecord:
+    id: int
+    job_id: int
+    started: float
+    finished: Optional[float]
+    success: Optional[bool]
+    message: Optional[str]
 
 
 class Database:
@@ -114,7 +183,8 @@ class Database:
             logger.exception('Failed to persist incident "%s"', title)
 
     def get_incidents(self, limit: int = 500, level: Optional[str] = None,
-                       since: Optional[float] = None) -> List[IncidentRecord]:
+                       since: Optional[float] = None,
+                       category: Optional[str] = None) -> List[IncidentRecord]:
         if self._conn is None:
             return []
         query = 'SELECT id, timestamp, category, level, title, message FROM incidents'
@@ -123,6 +193,9 @@ class Database:
         if level and level.lower() != 'all':
             clauses.append('level = ?')
             params.append(level)
+        if category and category.lower() != 'all':
+            clauses.append('category = ?')
+            params.append(category)
         if since is not None:
             clauses.append('timestamp >= ?')
             params.append(since)
@@ -230,6 +303,235 @@ class Database:
                 self._conn.commit()
         except sqlite3.Error:
             logger.exception('Failed to delete FIM baseline for "%s"', path)
+
+    # --- Audit events -------------------------------------------------------
+
+    def log_audit_event(
+        self,
+        action: str,
+        details: Optional[Any] = None,
+        actor: str = 'system',
+        target: str = '',
+        dry_run: bool = False,
+        success: bool = True,
+        message: str = '',
+        timestamp: Optional[float] = None,
+    ) -> None:
+        """Persist an audit trail row. Best-effort: never raises to callers."""
+        if self._conn is None:
+            return
+        ts = timestamp if timestamp is not None else time.time()
+        if details is None:
+            details_text = ''
+        elif isinstance(details, str):
+            details_text = details
+        else:
+            try:
+                details_text = json.dumps(details, ensure_ascii=False, default=str)
+            except Exception:
+                details_text = str(details)
+        try:
+            with self._lock:
+                self._conn.execute(
+                    'INSERT INTO audit_events '
+                    '(timestamp, actor, action, target, details, dry_run, success, message) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        ts,
+                        actor or 'system',
+                        action,
+                        target or '',
+                        details_text,
+                        1 if dry_run else 0,
+                        1 if success else 0,
+                        message or '',
+                    ),
+                )
+                self._conn.commit()
+        except sqlite3.Error:
+            logger.exception('Failed to persist audit event "%s"', action)
+
+    def get_audit_events(self, limit: int = 200) -> List[AuditEventRecord]:
+        if self._conn is None:
+            return []
+        try:
+            with self._lock:
+                cur = self._conn.execute(
+                    'SELECT id, timestamp, actor, action, target, details, '
+                    'dry_run, success, message '
+                    'FROM audit_events ORDER BY timestamp DESC LIMIT ?',
+                    (int(limit),),
+                )
+                rows = cur.fetchall()
+            return [
+                AuditEventRecord(
+                    id=r[0],
+                    timestamp=r[1],
+                    actor=r[2],
+                    action=r[3],
+                    target=r[4] or '',
+                    details=r[5] or '',
+                    dry_run=bool(r[6]),
+                    success=bool(r[7]),
+                    message=r[8] or '',
+                )
+                for r in rows
+            ]
+        except sqlite3.Error:
+            logger.exception('Failed to read audit events')
+            return []
+
+    # --- Persistent jobs ----------------------------------------------------
+
+    def upsert_job(
+        self,
+        name: str,
+        cron_like: Optional[str] = None,
+        enabled: bool = True,
+        next_run: Optional[float] = None,
+        payload: Optional[Any] = None,
+        last_run: Optional[float] = None,
+    ) -> None:
+        """Insert or update a named job definition."""
+        if self._conn is None:
+            return
+        if payload is None:
+            payload_text = None
+        elif isinstance(payload, str):
+            payload_text = payload
+        else:
+            try:
+                payload_text = json.dumps(payload, ensure_ascii=False, default=str)
+            except Exception:
+                payload_text = str(payload)
+        try:
+            with self._lock:
+                self._conn.execute(
+                    'INSERT INTO jobs (name, cron_like, enabled, last_run, next_run, payload) '
+                    'VALUES (?, ?, ?, ?, ?, ?) '
+                    'ON CONFLICT(name) DO UPDATE SET '
+                    'cron_like=COALESCE(excluded.cron_like, jobs.cron_like), '
+                    'enabled=excluded.enabled, '
+                    'next_run=COALESCE(excluded.next_run, jobs.next_run), '
+                    'payload=COALESCE(excluded.payload, jobs.payload), '
+                    'last_run=COALESCE(excluded.last_run, jobs.last_run)',
+                    (
+                        name,
+                        cron_like,
+                        1 if enabled else 0,
+                        last_run,
+                        next_run,
+                        payload_text,
+                    ),
+                )
+                self._conn.commit()
+        except sqlite3.Error:
+            logger.exception('Failed to upsert job "%s"', name)
+
+    def list_jobs(self) -> List[JobRecord]:
+        if self._conn is None:
+            return []
+        try:
+            with self._lock:
+                cur = self._conn.execute(
+                    'SELECT id, name, cron_like, enabled, last_run, next_run, payload '
+                    'FROM jobs ORDER BY name ASC'
+                )
+                rows = cur.fetchall()
+            return [
+                JobRecord(
+                    id=r[0],
+                    name=r[1],
+                    cron_like=r[2],
+                    enabled=bool(r[3]),
+                    last_run=r[4],
+                    next_run=r[5],
+                    payload=r[6],
+                )
+                for r in rows
+            ]
+        except sqlite3.Error:
+            logger.exception('Failed to list jobs')
+            return []
+
+    def record_job_run(
+        self,
+        job_id: int,
+        started: float,
+        finished: Optional[float] = None,
+        success: Optional[bool] = None,
+        message: str = '',
+    ) -> None:
+        if self._conn is None:
+            return
+        success_int = None if success is None else (1 if success else 0)
+        try:
+            with self._lock:
+                self._conn.execute(
+                    'INSERT INTO job_runs (job_id, started, finished, success, message) '
+                    'VALUES (?, ?, ?, ?, ?)',
+                    (int(job_id), started, finished, success_int, message or ''),
+                )
+                self._conn.commit()
+        except sqlite3.Error:
+            logger.exception('Failed to record job run for job_id=%s', job_id)
+
+    def get_due_jobs(self, now: Optional[float] = None) -> List[JobRecord]:
+        """Return enabled jobs whose ``next_run`` is due (or never scheduled)."""
+        if self._conn is None:
+            return []
+        ts = now if now is not None else time.time()
+        try:
+            with self._lock:
+                cur = self._conn.execute(
+                    'SELECT id, name, cron_like, enabled, last_run, next_run, payload '
+                    'FROM jobs '
+                    'WHERE enabled = 1 AND (next_run IS NULL OR next_run <= ?) '
+                    'ORDER BY COALESCE(next_run, 0) ASC',
+                    (ts,),
+                )
+                rows = cur.fetchall()
+            return [
+                JobRecord(
+                    id=r[0],
+                    name=r[1],
+                    cron_like=r[2],
+                    enabled=bool(r[3]),
+                    last_run=r[4],
+                    next_run=r[5],
+                    payload=r[6],
+                )
+                for r in rows
+            ]
+        except sqlite3.Error:
+            logger.exception('Failed to fetch due jobs')
+            return []
+
+    def mark_job_ran(
+        self,
+        job_id: int,
+        last_run: Optional[float] = None,
+        next_run: Optional[float] = None,
+    ) -> None:
+        """Update ``last_run`` / ``next_run`` after a job execution."""
+        if self._conn is None:
+            return
+        ran_at = last_run if last_run is not None else time.time()
+        try:
+            with self._lock:
+                if next_run is None:
+                    self._conn.execute(
+                        'UPDATE jobs SET last_run = ? WHERE id = ?',
+                        (ran_at, int(job_id)),
+                    )
+                else:
+                    self._conn.execute(
+                        'UPDATE jobs SET last_run = ?, next_run = ? WHERE id = ?',
+                        (ran_at, next_run, int(job_id)),
+                    )
+                self._conn.commit()
+        except sqlite3.Error:
+            logger.exception('Failed to mark job_id=%s as ran', job_id)
 
     def close(self) -> None:
         if self._conn is None:

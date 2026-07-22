@@ -25,13 +25,18 @@ logger = get_logger(__name__)
 # add_item(...) calls in ui/widgets/sidebar.py.
 _NAV_LABELS: Tuple[Tuple[str, str], ...] = (
     ('dashboard', 'Dashboard'),
+    ('command_center', 'Command Center'),
     ('storage', 'Stockage'),
     ('network', 'Réseau'),
     ('routing', 'Routage'),
     ('security', 'Sécurité'),
     ('infrastructure', 'Infrastructure'),
+    ('hypervisor', 'Hyperviseur'),
     ('performance', 'Performances'),
     ('incidents', 'Historique'),
+    ('deployment', 'Automatisation SSH (Batch)'),
+    ('automation', 'Automatisation'),
+    ('copilot', 'Copilote IA'),
 )
 
 # Best-effort, in-memory round-robin position per ZTNA client so repeated

@@ -61,6 +61,65 @@ def _which(*names: str) -> str:
     return ''
 
 
+def _twingate_standard_paths() -> List[str]:
+    """Known install locations for the Twingate desktop client on Windows/macOS/Linux."""
+    paths: List[str] = []
+    if sys.platform.startswith('win'):
+        for base in (
+            os.environ.get('ProgramFiles', r'C:\Program Files'),
+            os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'),
+            os.environ.get('LOCALAPPDATA', ''),
+        ):
+            if not base:
+                continue
+            paths.append(os.path.join(base, 'Twingate', 'Twingate.exe'))
+            paths.append(os.path.join(base, 'Twingate', 'Twingate.Service.exe'))
+            paths.append(os.path.join(base, 'Twingate', 'twingate.exe'))
+    elif sys.platform == 'darwin':
+        paths.append('/Applications/Twingate.app/Contents/MacOS/Twingate')
+    else:
+        paths.extend(['/usr/bin/twingate', '/usr/local/bin/twingate'])
+    return paths
+
+
+def _twingate_process_running() -> Tuple[bool, str]:
+    """Return (running, exe_path) if any Twingate process is alive."""
+    try:
+        import psutil
+    except ImportError:
+        return False, ''
+    for proc in psutil.process_iter(['name', 'exe']):
+        try:
+            name = (proc.info.get('name') or '').lower()
+            exe = proc.info.get('exe') or ''
+            if 'twingate' in name or 'twingate' in exe.lower():
+                return True, exe or name
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return False, ''
+
+
+def _detect_twingate() -> ZtnaClientInfo:
+    """Twingate rarely puts a ``twingate`` CLI on PATH; detect via install
+    dir + running service/process instead (common on Windows ZTNA)."""
+    tg_bin = _which('twingate', 'twingate.exe')
+    if not tg_bin:
+        for candidate in _twingate_standard_paths():
+            if os.path.isfile(candidate):
+                tg_bin = candidate
+                break
+    running, running_exe = _twingate_process_running()
+    if not tg_bin and running_exe and os.path.isfile(running_exe):
+        tg_bin = running_exe
+    available = bool(tg_bin) or running
+    label = 'Twingate (ZTNA)'
+    if available and running:
+        label = 'Twingate (ZTNA) — connecté'
+    elif available:
+        label = 'Twingate (ZTNA) — installé'
+    return ZtnaClientInfo(client='twingate', label=label, available=available, binary_path=tg_bin or '')
+
+
 def detect_ztna_clients() -> List[ZtnaClientInfo]:
     """Best-effort detection of installed ZTNA/VPN clients supporting
     scriptable domain/profile switching."""
@@ -76,8 +135,7 @@ def detect_ztna_clients() -> List[ZtnaClientInfo]:
     ts_bin = _which('tailscale', 'tailscale.exe')
     clients.append(ZtnaClientInfo(client='tailscale', label='Tailscale', available=bool(ts_bin), binary_path=ts_bin))
 
-    tg_bin = _which('twingate', 'twingate.exe')
-    clients.append(ZtnaClientInfo(client='twingate', label='Twingate (ZTNA)', available=bool(tg_bin), binary_path=tg_bin))
+    clients.append(_detect_twingate())
 
     return clients
 
@@ -207,19 +265,37 @@ def _activate_tailscale(account: str) -> Tuple[bool, str]:
     return False, f"Échec du switch Tailscale: {stderr or 'code ' + str(proc.returncode)}"
 
 
+def _resolve_twingate_binary() -> str:
+    """Prefer PATH CLI, else standard install / running process exe."""
+    info = _detect_twingate()
+    return info.binary_path
+
+
 def _activate_twingate(network: str) -> Tuple[bool, str]:
-    tg_bin = _which('twingate', 'twingate.exe')
+    tg_bin = _resolve_twingate_binary()
     if not tg_bin:
         return False, ('Client Twingate introuvable. Le CLI Twingate ne publie pas de '
                         "contrat stable pour changer de réseau par script sur toutes les "
                         "versions ; utilisez l'application Twingate si cette action échoue.")
-    # Best-effort: recent Twingate CLIs support `twingate auth <network>` /
-    # `twingate start --network <network>`. We try the more common form and
-    # report the raw outcome honestly rather than assuming success.
-    proc = _run([tg_bin, 'auth', network])
-    if proc.returncode == 0:
-        return True, f"Commande Twingate exécutée pour le réseau '{network}'."
-    stderr = (proc.stderr or proc.stdout or '').strip()
-    return False, (f"Le CLI Twingate a refusé la commande ({stderr or proc.returncode}). "
-                    "Selon la version installée, le changement de réseau doit parfois "
-                    "être effectué depuis l'application Twingate elle-même.")
+
+    # Try several CLI shapes used across Twingate desktop versions. First
+    # success wins; we report the last failure if all fail.
+    attempts = [
+        [tg_bin, 'auth', network],
+        [tg_bin, 'start', '--network', network],
+        [tg_bin, 'start', network],
+        [tg_bin, 'service', 'start'],
+    ]
+    last_err = ''
+    for cmd in attempts:
+        proc = _run(cmd)
+        if proc.returncode == 0:
+            joined = ' '.join(cmd[1:])
+            return True, f"Commande Twingate réussie ({joined}) pour '{network}'."
+        last_err = (proc.stderr or proc.stdout or '').strip() or f'code {proc.returncode}'
+
+    return False, (
+        f"Le CLI Twingate a refusé le basculement vers '{network}' ({last_err}). "
+        "Selon la version installée, ouvrez l'app Twingate et sélectionnez le réseau "
+        "manuellement, ou mettez à jour le CLI."
+    )

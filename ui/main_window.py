@@ -6,7 +6,10 @@ from PySide6.QtWidgets import (
     QFileDialog, QMessageBox, QApplication, QGraphicsOpacityEffect, QLabel,
     QInputDialog,
 )
-from PySide6.QtCore import Qt, QObject, QRunnable, QThreadPool, Signal, Slot, QPropertyAnimation, QEasingCurve
+from PySide6.QtCore import (
+    Qt, QObject, QRunnable, QThreadPool, Signal, Slot, QPropertyAnimation,
+    QEasingCurve, QTimer,
+)
 from PySide6.QtGui import QKeySequence, QShortcut, QActionGroup
 
 from ui.widgets.sidebar import Sidebar
@@ -20,6 +23,9 @@ from ui.views.hypervisor_view import HypervisorView
 from ui.views.performance_view import PerformanceView
 from ui.views.incidents_view import IncidentsView
 from ui.views.deployment_view import DeploymentView
+from ui.views.command_center_view import CommandCenterView
+from ui.views.automation_view import AutomationView
+from ui.views.copilot_view import CopilotView
 
 from ui.services.tray_manager import TrayManager, load_app_icon
 from ui.services.alert_service import AlertService
@@ -132,6 +138,7 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self._view_factories: Dict[str, Callable[[], QWidget]] = {
             'dashboard': DashboardView,
+            'command_center': CommandCenterView,
             'storage': StorageView,
             'network': NetworkView,
             'routing': RoutingView,
@@ -141,12 +148,15 @@ class MainWindow(QMainWindow):
             'performance': PerformanceView,
             'incidents': IncidentsView,
             'deployment': DeploymentView,
+            'automation': AutomationView,
+            'copilot': CopilotView,
         }
         self.views: Dict[str, QWidget] = {}
         self._nav_animation: Optional[QPropertyAnimation] = None
         self._pip_widget: Optional[PipWidget] = None
         self._command_palette: Optional[CommandPalette] = None
         self.pool = QThreadPool.globalInstance()
+        self._scheduler_timer: Optional[QTimer] = None
 
         main_layout.addWidget(self.stack, 1)
 
@@ -154,7 +164,6 @@ class MainWindow(QMainWindow):
 
         # status bar
         self.status = self.statusBar()
-        self.status.showMessage('Ready')
 
         self._build_menus()
 
@@ -171,6 +180,8 @@ class MainWindow(QMainWindow):
         self.alert_service = AlertService(parent=self)
         self.alert_service.alert_raised.connect(self._on_alert_raised)
         self.alert_service.start()
+
+        self._init_background_jobs()
 
         # default navigation to dashboard
         self._apply_profile_to_sidebar()
@@ -241,6 +252,13 @@ class MainWindow(QMainWindow):
             view.html_report_requested.connect(self._on_export_html_report)
         if hasattr(view, 'pdf_report_requested'):
             view.pdf_report_requested.connect(self._on_export_pdf_report)
+        if key == 'command_center':
+            if hasattr(view, 'open_ssh_requested'):
+                view.open_ssh_requested.connect(self._on_cc_open_ssh)
+            if hasattr(view, 'open_latency_requested'):
+                view.open_latency_requested.connect(self._on_cc_open_latency)
+            if hasattr(view, 'run_playbook_requested'):
+                view.run_playbook_requested.connect(self._on_cc_run_playbook)
         return view
 
     def on_navigate(self, key: str):
@@ -250,8 +268,65 @@ class MainWindow(QMainWindow):
         view = self._get_or_create_view(key)
         if view is None:
             return
+        self.sidebar.select(key)
         self._transition_to(view)
         self.status.showMessage(f'View: {key}')
+
+    def _on_cc_open_ssh(self, payload: object) -> None:
+        data = payload if isinstance(payload, dict) else {}
+        host = str(data.get('host') or '').strip()
+        if not host:
+            return
+        if not profile_mod.is_view_allowed('deployment'):
+            self.status.showMessage('Automatisation SSH non autorisée pour ce profil', 5000)
+            return
+        view = self._get_or_create_view('deployment')
+        if view is None:
+            return
+        if hasattr(view, 'apply_connection_context'):
+            view.apply_connection_context(
+                host,
+                username=str(data.get('username') or ''),
+                port=int(data.get('port') or 22),
+            )
+        self.sidebar.select('deployment')
+        self._transition_to(view)
+        self.status.showMessage(f'Automatisation SSH : {host}', 5000)
+
+    def _on_cc_open_latency(self, target: str) -> None:
+        host = (target or '').strip()
+        if not host:
+            return
+        if not profile_mod.is_view_allowed('network'):
+            self.status.showMessage('Vue Réseau non autorisée pour ce profil', 5000)
+            return
+        view = self._get_or_create_view('network')
+        if view is None:
+            return
+        if hasattr(view, 'focus_latency'):
+            view.focus_latency(host)
+        self.sidebar.select('network')
+        self._transition_to(view)
+        self.status.showMessage(f'Latence : {host}', 5000)
+
+    def _on_cc_run_playbook(self, payload: object) -> None:
+        data = payload if isinstance(payload, dict) else {}
+        name = str(data.get('playbook') or '').strip()
+        if not name:
+            return
+        if not profile_mod.is_view_allowed('automation'):
+            self.status.showMessage('Automatisation non autorisée pour ce profil', 5000)
+            return
+        view = self._get_or_create_view('automation')
+        if view is None:
+            return
+        self.sidebar.select('automation')
+        self._transition_to(view)
+        if hasattr(view, 'run_named_playbook_dry'):
+            view.run_named_playbook_dry(name, data)
+        elif hasattr(view, 'apply_node_context'):
+            view.apply_node_context(data)
+        self.status.showMessage(f'Playbook « {name} » (simulation)', 5000)
 
     def _apply_profile_to_sidebar(self):
         allowed = set(profile_mod.allowed_views())
@@ -475,6 +550,87 @@ class MainWindow(QMainWindow):
 
     # --- lifecycle -----------------------------------------------------------------
 
+    def _init_background_jobs(self) -> None:
+        """Register scheduler handlers and start the 2s tick timer."""
+        try:
+            from core.job_scheduler import get_scheduler
+            scheduler = get_scheduler()
+        except Exception:
+            logger.warning('Job scheduler unavailable; background jobs not started', exc_info=True)
+            return
+
+        def _telemetry_collect(payload=None):
+            try:
+                from modules.telemetry.collector import sample_once
+                sample_once()
+            except Exception:
+                try:
+                    from modules.telemetry.collector import get_collector
+                    get_collector().sample_once()
+                except Exception:
+                    logger.debug('telemetry_collect failed', exc_info=True)
+
+        def _retention(payload=None):
+            try:
+                from core.timeseries import get_timeseries
+                ts = get_timeseries()
+                if getattr(ts, 'available', False):
+                    if hasattr(ts, 'rollup_and_prune'):
+                        ts.rollup_and_prune()
+                    else:
+                        ts.prune_raw()
+            except Exception:
+                logger.debug('retention job failed', exc_info=True)
+            try:
+                get_database().prune_older_than(days=30)
+            except Exception:
+                logger.debug('incident prune failed', exc_info=True)
+
+        def _self_heal(payload=None):
+            try:
+                from modules.automation.self_healing import tick
+                tick()
+            except Exception:
+                logger.debug('self_heal_tick failed', exc_info=True)
+
+        def _hunt(payload=None):
+            try:
+                from modules.security.hunter import hunt_once
+                hunt_once()
+            except Exception:
+                logger.debug('hunt_tick failed', exc_info=True)
+
+        try:
+            scheduler.register_handler('telemetry_collect', _telemetry_collect)
+            scheduler.register_handler('retention', _retention)
+            scheduler.register_handler('self_heal_tick', _self_heal)
+            scheduler.register_handler('hunt_tick', _hunt)
+            scheduler.schedule_interval('telemetry_collect', 10, {})
+            scheduler.schedule_interval('retention', 3600, {})
+            scheduler.schedule_interval('self_heal_tick', 60, {})
+            scheduler.schedule_interval('hunt_tick', 120, {})
+        except Exception:
+            logger.exception('Failed to register/schedule background jobs')
+
+        # Kick an immediate telemetry sample if collector is present
+        try:
+            from modules.telemetry.collector import sample_once
+            sample_once()
+        except Exception:
+            logger.debug('Initial telemetry sample skipped', exc_info=True)
+
+        self._scheduler_timer = QTimer(self)
+        self._scheduler_timer.setInterval(2000)
+        self._scheduler_timer.timeout.connect(self._on_scheduler_tick)
+        self._scheduler_timer.start()
+
+    def _on_scheduler_tick(self) -> None:
+        try:
+            from core.job_scheduler import get_scheduler
+            get_scheduler().tick()
+        except Exception:
+            logger.debug('scheduler tick failed', exc_info=True)
+
     def closeEvent(self, event):
         if self.tray.available and not self._is_quitting:
             event.ignore()
@@ -497,6 +653,18 @@ class MainWindow(QMainWindow):
 
     def _shutdown_all(self):
         """Stop every timer/thread/worker so the process can exit cleanly."""
+        if self._scheduler_timer is not None:
+            try:
+                self._scheduler_timer.stop()
+            except Exception:
+                logger.exception('Error stopping scheduler timer')
+
+        try:
+            from core.job_scheduler import get_scheduler
+            get_scheduler().shutdown()
+        except Exception:
+            logger.debug('Error shutting down job scheduler', exc_info=True)
+
         try:
             self.alert_service.shutdown()
         except Exception:
@@ -538,6 +706,14 @@ class MainWindow(QMainWindow):
             QThreadPool.globalInstance().waitForDone(5000)
         except Exception:
             logger.exception('Error waiting for thread pool to drain')
+
+        try:
+            from core.timeseries import get_timeseries
+            ts = get_timeseries()
+            if hasattr(ts, 'close'):
+                ts.close()
+        except Exception:
+            logger.debug('Error closing timeseries store', exc_info=True)
 
         try:
             get_database().close()

@@ -371,6 +371,17 @@ class NetworkView(QWidget):
         add_block_ip_action(menu, ip, self.pool, self)
         menu.exec_(self.table.viewport().mapToGlobal(pos))
 
+    def focus_latency(self, target: str) -> None:
+        """Switch to the Latence tab and ensure ``target`` is monitored."""
+        target = (target or '').strip()
+        if not target:
+            return
+        idx = self.tabs.indexOf(self.latency_view)
+        if idx >= 0:
+            self.tabs.setCurrentIndex(idx)
+        if hasattr(self.latency_view, 'focus_target'):
+            self.latency_view.focus_target(target, replace=False)
+
     def shutdown(self):
         """Stop any nested timers/workers before the app closes."""
         try:

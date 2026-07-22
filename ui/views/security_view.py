@@ -1,6 +1,7 @@
 """Security view: listening-ports audit (with zero-latency category
 filtering via QSortFilterProxyModel), local shares, firewall status,
-active defense (rogue DHCP/DNS), and file integrity monitoring."""
+active defense (rogue DHCP/DNS), file integrity monitoring, and threat hunter."""
+from datetime import datetime
 from typing import Optional
 
 from PySide6.QtWidgets import (
@@ -8,16 +9,18 @@ from PySide6.QtWidgets import (
     QLabel, QHBoxLayout, QMenu, QMessageBox, QTabWidget, QComboBox, QGroupBox,
     QTableWidget, QTableWidgetItem, QFileDialog, QTextEdit, QAbstractItemView,
 )
-from PySide6.QtGui import QAction, QStandardItemModel, QStandardItem
+from PySide6.QtGui import QAction, QStandardItemModel, QStandardItem, QColor, QBrush
 from PySide6.QtCore import Qt, QThreadPool, QPoint, QSortFilterProxyModel
 
 import psutil
 
+from core.database import get_database
 from core.logging_config import get_logger
 from modules.security.ports import list_listening_ports
 from modules.security.classification import classify, CATEGORY_LABELS
 from modules.security.rogue_detector import detect_rogue_dhcp, detect_dns_spoofing
 from modules.security import fim as fim_mod
+from modules.security import hunter as hunter_mod
 from modules.network.routing import list_routes
 from ui.views.shares_view import SharesView
 from ui.views.firewall_view import FirewallView
@@ -45,6 +48,12 @@ _FIM_STATUS_KIND = {
     fim_mod.STATUS_MODIFIED: ('Modifié', 'danger'),
     fim_mod.STATUS_MISSING: ('Manquant', 'danger'),
     fim_mod.STATUS_NOT_BASELINED: ('Non suivi', 'warn'),
+}
+
+_HUNTER_LEVEL_COLORS = {
+    'critical': QColor(255, 205, 205),
+    'warning': QColor(255, 240, 200),
+    'info': QColor(220, 235, 255),
 }
 
 class PortsFilterProxy(QSortFilterProxyModel):
@@ -287,6 +296,188 @@ class FileIntegrityTab(QWidget):
         self.pool.start(worker)
 
 
+class HunterTab(QWidget):
+    """Threat hunter: baseline ports/processes, scan, and findings list."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._busy = False
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(
+            '<b>Chasse aux menaces</b> — ports en écoute et pics de processus vs baseline'
+        ))
+
+        info = QLabel(
+            'Compare l\'état actuel aux ports/processus de référence. '
+            'Le premier scan crée la baseline ; les suivants signalent les anomalies.'
+        )
+        info.setWordWrap(True)
+        info.setStyleSheet('color: #94A3B8;')
+        layout.addWidget(info)
+
+        self.meta_label = QLabel('Baseline: —\nDernier scan: —')
+        self.meta_label.setWordWrap(True)
+        self.meta_label.setStyleSheet('color: #E2E8F0;')
+        layout.addWidget(self.meta_label)
+
+        btn_row = QHBoxLayout()
+        self.scan_btn = QPushButton('Scanner maintenant')
+        self.scan_btn.clicked.connect(self._on_scan)
+        btn_row.addWidget(self.scan_btn)
+        self.reset_btn = QPushButton('Réinitialiser la baseline')
+        self.reset_btn.clicked.connect(self._on_reset_baseline)
+        btn_row.addWidget(self.reset_btn)
+        self.refresh_btn = QPushButton('Actualiser')
+        self.refresh_btn.clicked.connect(self.reload)
+        btn_row.addWidget(self.refresh_btn)
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
+
+        layout.addWidget(QLabel('Détections (incidents hunter)'))
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(
+            ['Horodatage', 'Niveau', 'Titre', 'Message']
+        )
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSortingEnabled(True)
+        layout.addWidget(self.table)
+
+        self.status_label = QLabel('Prêt')
+        self.status_label.setStyleSheet('color: #94A3B8;')
+        layout.addWidget(self.status_label)
+
+        self.pool = QThreadPool.globalInstance()
+        self.reload()
+
+    def reload(self) -> None:
+        self._refresh_meta()
+        self.status_label.setText('Chargement des détections…')
+        worker = FuncWorker(get_database().get_incidents, limit=200, category='hunter')
+        worker.signals.finished.connect(self._on_findings)
+        self.pool.start(worker)
+
+    def _refresh_meta(self) -> None:
+        baseline = hunter_mod.get_baseline_info()
+        last = hunter_mod.get_last_hunt()
+        if baseline:
+            try:
+                created = datetime.fromtimestamp(float(baseline.get('created_at') or 0))
+                created_s = created.strftime('%Y-%m-%d %H:%M:%S')
+            except (TypeError, ValueError, OSError):
+                created_s = '—'
+            ports = len(baseline.get('ports') or [])
+            procs = baseline.get('process_count', '—')
+            base_line = f'Baseline: {created_s} — {ports} port(s), {procs} processus'
+        else:
+            base_line = 'Baseline: aucune (premier scan la créera)'
+
+        if last:
+            try:
+                ts = datetime.fromtimestamp(float(last.get('ts') or 0)).strftime('%Y-%m-%d %H:%M:%S')
+            except (TypeError, ValueError, OSError):
+                ts = '—'
+            parts = [f'Dernier scan: {ts}']
+            if last.get('baseline_created'):
+                parts.append('baseline créée')
+            new_ports = last.get('new_ports') or []
+            parts.append(f'{len(new_ports)} nouveau(x) port(s)')
+            if last.get('process_spike'):
+                parts.append('pic de processus')
+            parts.append(f"{last.get('process_count', '—')} processus")
+            scan_line = ' — '.join(parts)
+        else:
+            scan_line = 'Dernier scan: aucun dans cette session'
+        self.meta_label.setText(f'{base_line}\n{scan_line}')
+
+    def _on_findings(self, result) -> None:
+        if isinstance(result, Exception):
+            self.status_label.setText(f'Erreur: {result}')
+            return
+        records = result or []
+        self.table.setSortingEnabled(False)
+        self.table.setRowCount(len(records))
+        for row, rec in enumerate(records):
+            try:
+                dt_str = datetime.fromtimestamp(rec.timestamp).strftime('%Y-%m-%d %H:%M:%S')
+            except (TypeError, ValueError, OSError):
+                dt_str = '—'
+            items = [
+                QTableWidgetItem(dt_str),
+                QTableWidgetItem(str(rec.level or '')),
+                QTableWidgetItem(str(rec.title or '')),
+                QTableWidgetItem(str(rec.message or '')),
+            ]
+            color = _HUNTER_LEVEL_COLORS.get((rec.level or '').lower())
+            for col, item in enumerate(items):
+                if color is not None:
+                    item.setBackground(QBrush(color))
+                    item.setForeground(QBrush(QColor(0, 0, 0)))
+                self.table.setItem(row, col, item)
+        self.table.setSortingEnabled(True)
+        self.status_label.setText(f'{len(records)} détection(s)')
+
+    def _on_scan(self) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self.scan_btn.setEnabled(False)
+        self.status_label.setText('Scan en cours…')
+        worker = FuncWorker(hunter_mod.hunt_once)
+        worker.signals.finished.connect(self._on_scan_done)
+        self.pool.start(worker)
+
+    def _on_scan_done(self, result) -> None:
+        self._busy = False
+        self.scan_btn.setEnabled(True)
+        if isinstance(result, Exception):
+            self.status_label.setText(f'Erreur: {result}')
+            return
+        summary = result or {}
+        if summary.get('baseline_created'):
+            msg = 'Baseline créée.'
+        else:
+            n = len(summary.get('new_ports') or [])
+            spike = ' + pic de processus' if summary.get('process_spike') else ''
+            msg = f'Scan terminé — {n} nouveau(x) port(s){spike}.'
+        self.status_label.setText(msg)
+        self.reload()
+
+    def _on_reset_baseline(self) -> None:
+        reply = QMessageBox.question(
+            self, 'Réinitialiser la baseline',
+            'Supprimer la baseline actuelle et en créer une nouvelle '
+            'à partir de l\'état présent ?',
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        if self._busy:
+            return
+        self._busy = True
+        self.reset_btn.setEnabled(False)
+        self.status_label.setText('Réinitialisation…')
+        worker = FuncWorker(hunter_mod.reset_baseline, recreate=True)
+        worker.signals.finished.connect(self._on_reset_done)
+        self.pool.start(worker)
+
+    def _on_reset_done(self, result) -> None:
+        self._busy = False
+        self.reset_btn.setEnabled(True)
+        if isinstance(result, Exception):
+            QMessageBox.warning(self, 'Chasse', str(result))
+            self.status_label.setText(f'Erreur: {result}')
+            return
+        self.status_label.setText('Baseline réinitialisée.')
+        self.reload()
+
+
 class SecurityView(QWidget):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -364,6 +555,8 @@ class SecurityView(QWidget):
         self.tabs.addTab(self.active_defense_tab, 'Défense Active')
         self.fim_tab = FileIntegrityTab()
         self.tabs.addTab(self.fim_tab, 'Intégrité des fichiers')
+        self.hunter_tab = HunterTab()
+        self.tabs.addTab(self.hunter_tab, 'Chasse aux menaces')
 
         self.pool = QThreadPool.globalInstance()
         self.load_ports()

@@ -52,18 +52,21 @@ def install_no_window_patch() -> None:
         return
 
     _orig_run = subprocess.run
-    _orig_popen = subprocess.Popen
+    _OrigPopen = subprocess.Popen
 
     def _run(*args, **kwargs):
         kwargs['creationflags'] = int(kwargs.get('creationflags') or 0) | flags
         return _orig_run(*args, **kwargs)
 
-    def _popen(*args, **kwargs):
-        kwargs['creationflags'] = int(kwargs.get('creationflags') or 0) | flags
-        return _orig_popen(*args, **kwargs)
+    # Must remain a real class: asyncio/paramiko do ``class Popen(subprocess.Popen)``.
+    # A plain function wrapper breaks that (TypeError: function() argument 'code'...).
+    class _NoWindowPopen(_OrigPopen):  # type: ignore[misc,valid-type]
+        def __init__(self, *args, **kwargs):
+            kwargs['creationflags'] = int(kwargs.get('creationflags') or 0) | flags
+            super().__init__(*args, **kwargs)
 
     subprocess.run = _run  # type: ignore[assignment]
-    subprocess.Popen = _popen  # type: ignore[misc]
+    subprocess.Popen = _NoWindowPopen  # type: ignore[misc]
     _NO_WINDOW_PATCH_INSTALLED = True
     logger.info('Installed Windows CREATE_NO_WINDOW subprocess patch')
 

@@ -295,9 +295,13 @@ def quick_ping(ip: str) -> Tuple[bool, Optional[float]]:
                 timeout=3
             )
             if result.returncode == 0:
-                # Parse latency from output
+                # Parse latency — Windows FR uses "temps=", EN uses "time="
                 import re
-                match = re.search(r'time[<=](\d+)ms', result.stdout)
+                match = re.search(
+                    r'(?:time|temps|zeit|tiempo)[<=]\s*(\d+(?:\.\d+)?)\s*ms',
+                    result.stdout,
+                    re.IGNORECASE,
+                )
                 if match:
                     return True, float(match.group(1))
                 return True, None
@@ -313,7 +317,11 @@ def quick_ping(ip: str) -> Tuple[bool, Optional[float]]:
             )
             if result.returncode == 0:
                 import re
-                match = re.search(r'time=(\d+(?:\.\d+)?)\s*ms', result.stdout)
+                match = re.search(
+                    r'(?:time|temps|zeit|tiempo)=(\d+(?:\.\d+)?)\s*ms',
+                    result.stdout,
+                    re.IGNORECASE,
+                )
                 if match:
                     return True, float(match.group(1))
                 return True, None

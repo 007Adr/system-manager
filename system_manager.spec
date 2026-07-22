@@ -111,9 +111,44 @@ except Exception:
         'keyring.backends.null',
     ]
 
+# proxmoxer / requests: ProxmoxAPI lazy-loads backends; top-level
+# 'proxmoxer' alone is not enough in a frozen build (ImportError →
+# "Le paquet 'proxmoxer' n'est pas installé" even when listed).
+try:
+    hidden_imports += collect_submodules('proxmoxer')
+except Exception:
+    hidden_imports += [
+        'proxmoxer.core',
+        'proxmoxer.backends',
+        'proxmoxer.backends.https',
+        'proxmoxer.backends.base_ssh',
+        'proxmoxer.tools',
+    ]
+try:
+    hidden_imports += collect_submodules('requests')
+except Exception:
+    pass
+
 # scapy layers are imported dynamically
 try:
     hidden_imports += collect_submodules('scapy.layers')
+except Exception:
+    pass
+
+# V3 Command Center: DuckDB + playbooks + graph + terminal emulator
+hidden_imports += [
+    'duckdb',
+    'yaml',
+    'jinja2',
+    'networkx',
+    'pyte',
+]
+try:
+    hidden_imports += collect_submodules('duckdb')
+except Exception:
+    pass
+try:
+    hidden_imports += collect_submodules('jinja2')
 except Exception:
     pass
 

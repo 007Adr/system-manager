@@ -13,3 +13,8 @@ paramiko>=3.0,<4        # SSH client for remote command execution (modules/netwo
 scapy>=2.5,<3           # Raw packet capture/crafting for rogue DHCP/DNS detection (modules/security/rogue_detector.py)
                         # Windows also requires Npcap (https://npcap.com) installed system-wide; not a pip package.
 reportlab>=4.0,<5       # PDF audit report generation (modules/reporting/pdf_report_generator.py)
+duckdb>=1.0,<2          # Embedded analytics store (core/timeseries.py)
+PyYAML>=6.0             # Playbook YAML loading (modules/automation/playbooks.py)
+Jinja2>=3.1             # Playbook command templating
+networkx>=3.0           # Optional graph helpers (modules/network/graph_model.py)
+pyte>=0.8.1             # Optional terminal emulator for SSH mux view

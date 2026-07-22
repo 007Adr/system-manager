@@ -4,6 +4,9 @@ non-secret connection metadata + optionally the secret (password/key
 passphrase) in the OS credential vault, and run a pasted list of CLI
 commands sequentially over one session with streamed output.
 
+Supports mono-hôte (formulaire) or multi-hôte fan-out against selected
+saved accounts (sequential or bounded parallel via ``FuncWorker``).
+
 Deliberately NOT vendor-aware: this is a generic "connect once, run N
 commands in order, stream results" tool (see
 ``modules/network/ssh_client.py`` docstring), so the button is labeled
@@ -14,13 +17,14 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QGroupBox, QLabel,
     QLineEdit, QSpinBox, QPushButton, QComboBox, QFileDialog, QMessageBox,
-    QPlainTextEdit, QRadioButton, QButtonGroup, QSplitter,
+    QPlainTextEdit, QRadioButton, QButtonGroup, QSplitter, QListWidget,
+    QListWidgetItem, QAbstractItemView,
 )
 
 from core.credential_vault import (
@@ -37,6 +41,7 @@ logger = get_logger(__name__)
 
 _NAMESPACE = 'ssh'
 _CONNECTIONS_FILE = get_config_path('ssh_connections.json')
+_MAX_PARALLEL_HOSTS = 3
 
 
 def _account_id(host: str, username: str, port: int) -> str:
@@ -67,6 +72,57 @@ def _save_connections(connections: Dict[str, dict]) -> None:
             json.dump(connections, f, indent=2, sort_keys=True)
     except OSError:
         logger.warning('Failed to persist connection index at %s', _CONNECTIONS_FILE)
+
+
+def _run_commands_on_host(
+    account_id: str,
+    host: str,
+    port: int,
+    username: str,
+    password: Optional[str],
+    commands: List[str],
+    key_filename: Optional[str],
+    stop_flag,
+) -> Dict[str, Any]:
+    """Execute ``commands`` on one host; return a report dict for the UI.
+
+    Designed to run inside a ``FuncWorker`` (Qt-free body).
+    """
+    blocks: List[str] = []
+    ran = 0
+    failed = 0
+    label = account_id or f'{username}@{host}:{port}'
+    blocks.append(f'======== {label} ========\n')
+    try:
+        for command, output_text, exit_status in run_commands(
+            host, port, username, password, commands,
+            key_filename=key_filename,
+            stop_flag=stop_flag,
+        ):
+            if exit_status is None:
+                block = f'--- {command} ---\n{output_text}\n'
+                if command != '<connexion>':
+                    failed += 1
+            else:
+                ran += 1
+                if exit_status != 0:
+                    failed += 1
+                block = f'--- {command} (code {exit_status}) ---\n{output_text}\n'
+            blocks.append(block)
+            if stop_flag():
+                blocks.append('(arrêt demandé)\n')
+                break
+    except Exception as e:  # defensive: never crash the pool thread
+        logger.exception('Unexpected error while running SSH commands on %s', label)
+        failed += 1
+        blocks.append(f'Erreur inattendue: {e}\n')
+    blocks.append(f'-- résumé {label}: {ran} ok, {failed} échec(s) --\n\n')
+    return {
+        'account_id': label,
+        'text': ''.join(blocks),
+        'ran': ran,
+        'failed': failed,
+    }
 
 
 class _RunCommandsSignals(QObject):
@@ -139,18 +195,26 @@ class DeploymentView(QWidget):
         self.pool = QThreadPool.globalInstance()
         self._test_worker: Optional[FuncWorker] = None
         self._run_worker: Optional[RunCommandsWorker] = None
+        self._batch_workers: List[FuncWorker] = []
+        self._batch_queue: List[dict] = []
+        self._batch_inflight = 0
+        self._batch_max_parallel = 1
+        self._batch_commands: List[str] = []
+        self._batch_stop = False
+        self._batch_total_ran = 0
+        self._batch_total_failed = 0
+        self._batch_hosts_done = 0
+        self._batch_hosts_total = 0
         self._saved_connections: Dict[str, dict] = _load_saved_connections()
 
         layout = QVBoxLayout(self)
 
-        header = QLabel('<b>Déploiement SSH</b>')
+        header = QLabel('<b>Automatisation SSH (Batch)</b>')
         layout.addWidget(header)
 
         info = QLabel(
-            "Connexion générique à un équipement réseau ou serveur par SSH pour tester "
-            "l'accès et exécuter une liste de commandes dans l'ordre, sur une même session. "
-            "Outil volontairement générique (pas d'automatisation Cisco/OpenWrt spécifique) : "
-            "les commandes saisies sont exécutées telles quelles."
+            "Exécutez une liste de commandes sur un ou plusieurs hôtes "
+            "(comptes enregistrés, sélection multiple) — séquentiel ou parallèle borné."
         )
         info.setWordWrap(True)
         info.setStyleSheet('color: #94A3B8;')
@@ -182,6 +246,33 @@ class DeploymentView(QWidget):
         saved_row.addWidget(self.delete_saved_btn)
         saved_row.addStretch()
         conn_layout.addLayout(saved_row)
+
+        targets_label = QLabel(
+            'Cibles multi-hôte (Ctrl+clic pour sélection multiple ; '
+            'vide = formulaire ci-dessous) :'
+        )
+        targets_label.setWordWrap(True)
+        targets_label.setStyleSheet('color: #94A3B8;')
+        conn_layout.addWidget(targets_label)
+
+        self.targets_list = QListWidget()
+        self.targets_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.targets_list.setMinimumHeight(88)
+        self.targets_list.setMaximumHeight(140)
+        conn_layout.addWidget(self.targets_list)
+
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel("Mode d'exécution:"))
+        self.mode_sequential_radio = QRadioButton('Séquentiel')
+        self.mode_parallel_radio = QRadioButton(f'Parallèle (max {_MAX_PARALLEL_HOSTS})')
+        self.mode_sequential_radio.setChecked(True)
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.addButton(self.mode_sequential_radio)
+        self.mode_group.addButton(self.mode_parallel_radio)
+        mode_row.addWidget(self.mode_sequential_radio)
+        mode_row.addWidget(self.mode_parallel_radio)
+        mode_row.addStretch()
+        conn_layout.addLayout(mode_row)
 
         form = QFormLayout()
         self.host_input = QLineEdit()
@@ -282,16 +373,56 @@ class DeploymentView(QWidget):
 
         self._refresh_saved_combo()
 
+    def apply_connection_context(
+        self,
+        host: str,
+        username: str = '',
+        port: int = 22,
+    ) -> None:
+        """Prefill the connection form (e.g. from Command Center)."""
+        host = (host or '').strip()
+        if not host:
+            return
+        self.saved_combo.setCurrentIndex(0)
+        self.host_input.setText(host)
+        if username:
+            self.username_input.setText(str(username).strip())
+        try:
+            self.port_input.setValue(int(port or 22))
+        except (TypeError, ValueError):
+            self.port_input.setValue(22)
+        user_bit = f'{username}@' if username else ''
+        self.connection_status_label.setText(
+            f'Contexte importé : {user_bit}{host}:{int(port or 22)}'
+        )
+        self.connection_status_label.setStyleSheet('color: #94A3B8;')
+
     # --- saved connections -----------------------------------------------------------
+
+    def _known_account_ids(self) -> List[str]:
+        return sorted(set(list_known_account_ids(_NAMESPACE)) | set(self._saved_connections.keys()))
 
     def _refresh_saved_combo(self):
         self.saved_combo.blockSignals(True)
         self.saved_combo.clear()
         self.saved_combo.addItem('— Nouvelle connexion —', None)
-        known_ids = set(list_known_account_ids(_NAMESPACE)) | set(self._saved_connections.keys())
-        for account_id in sorted(known_ids):
+        known_ids = self._known_account_ids()
+        for account_id in known_ids:
             self.saved_combo.addItem(account_id, account_id)
         self.saved_combo.blockSignals(False)
+
+        selected = {
+            item.data(Qt.UserRole)
+            for item in self.targets_list.selectedItems()
+            if item.data(Qt.UserRole)
+        }
+        self.targets_list.clear()
+        for account_id in known_ids:
+            item = QListWidgetItem(account_id)
+            item.setData(Qt.UserRole, account_id)
+            self.targets_list.addItem(item)
+            if account_id in selected:
+                item.setSelected(True)
 
     def _on_saved_connection_selected(self, _index: int):
         account_id = self.saved_combo.currentData()
@@ -386,6 +517,52 @@ class DeploymentView(QWidget):
             return False
         return True
 
+    def _resolve_saved_target(self, account_id: str) -> Optional[dict]:
+        """Build a runnable target dict from vault + saved metadata."""
+        meta = self._saved_connections.get(account_id)
+        if not meta:
+            QMessageBox.warning(
+                self, 'Erreur',
+                f"Métadonnées locales introuvables pour '{account_id}'. "
+                "Rechargez ou ré-enregistrez cette connexion.",
+            )
+            return None
+        host = (meta.get('host') or '').strip()
+        username = (meta.get('username') or '').strip()
+        port = int(meta.get('port', 22) or 22)
+        if not host or not username:
+            QMessageBox.warning(self, 'Erreur', f"Connexion '{account_id}' incomplète (hôte/utilisateur).")
+            return None
+        auth_method = meta.get('auth_method', 'password')
+        key_filename = (meta.get('key_filename') or '').strip() if auth_method == 'key' else None
+        if key_filename and not os.path.isfile(key_filename):
+            QMessageBox.warning(self, 'Erreur', f"Le fichier de clé '{key_filename}' n'existe pas ({account_id}).")
+            return None
+        password = get_credential(_NAMESPACE, account_id)
+        return {
+            'account_id': account_id,
+            'host': host,
+            'port': port,
+            'username': username,
+            'password': password,
+            'key_filename': key_filename or None,
+        }
+
+    def _selected_batch_targets(self) -> List[dict]:
+        targets: List[dict] = []
+        for item in self.targets_list.selectedItems():
+            account_id = item.data(Qt.UserRole)
+            if not account_id:
+                continue
+            resolved = self._resolve_saved_target(account_id)
+            if resolved is None:
+                return []
+            targets.append(resolved)
+        return targets
+
+    def _batch_busy(self) -> bool:
+        return self._run_worker is not None or self._batch_inflight > 0 or bool(self._batch_queue)
+
     # --- test connection -----------------------------------------------------------
 
     def _on_test_connection_clicked(self):
@@ -455,16 +632,38 @@ class DeploymentView(QWidget):
     # --- run commands -----------------------------------------------------------
 
     def _on_run_commands_clicked(self):
-        if self._run_worker is not None:
+        if self._batch_busy():
             QMessageBox.information(self, 'En cours', 'Une exécution est déjà en cours.')
-            return
-        if not self._validate_form():
             return
 
         raw_commands = self.commands_edit.toPlainText()
         commands = [line.strip() for line in raw_commands.splitlines() if line.strip()]
         if not commands:
             QMessageBox.warning(self, 'Erreur', 'Saisissez au moins une commande à exécuter.')
+            return
+
+        targets = self._selected_batch_targets()
+        if self.targets_list.selectedItems() and not targets:
+            # Selection existed but resolve failed (dialog already shown).
+            return
+
+        if targets:
+            labels = [t['account_id'] for t in targets]
+            mode = 'parallèle' if self.mode_parallel_radio.isChecked() else 'séquentiel'
+            reply = QMessageBox.question(
+                self, 'Confirmation',
+                f"Exécuter {len(commands)} commande(s) sur {len(targets)} hôte(s) ({mode}) ?\n\n"
+                + '\n'.join(f'• {lab}' for lab in labels)
+                + "\n\nL'exécution de commandes à distance peut modifier la configuration "
+                "des équipements cibles ; assurez-vous que ces commandes sont sûres.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+            self._start_multi_host_batch(targets, commands)
+            return
+
+        if not self._validate_form():
             return
 
         host, port, username, password, key_filename = self._current_form_values()
@@ -490,10 +689,108 @@ class DeploymentView(QWidget):
         self._run_worker = worker
         self.pool.start(worker)
 
+    def _start_multi_host_batch(self, targets: List[dict], commands: List[str]) -> None:
+        self.output_log.clear()
+        self.run_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self._batch_stop = False
+        self._batch_commands = commands
+        self._batch_queue = list(targets)
+        self._batch_inflight = 0
+        self._batch_total_ran = 0
+        self._batch_total_failed = 0
+        self._batch_hosts_done = 0
+        self._batch_hosts_total = len(targets)
+        self._batch_workers = []
+        self._batch_max_parallel = (
+            _MAX_PARALLEL_HOSTS if self.mode_parallel_radio.isChecked() else 1
+        )
+        mode = 'parallèle' if self._batch_max_parallel > 1 else 'séquentiel'
+        self.connection_status_label.setText(
+            f'Batch multi-hôte ({mode}) : 0/{self._batch_hosts_total} hôte(s)...'
+        )
+        self.connection_status_label.setStyleSheet('')
+        self._pump_batch_queue()
+
+    def _pump_batch_queue(self) -> None:
+        while (
+            not self._batch_stop
+            and self._batch_queue
+            and self._batch_inflight < self._batch_max_parallel
+        ):
+            target = self._batch_queue.pop(0)
+            worker = FuncWorker(
+                _run_commands_on_host,
+                target['account_id'],
+                target['host'],
+                target['port'],
+                target['username'],
+                target['password'],
+                self._batch_commands,
+                target['key_filename'],
+                lambda: self._batch_stop,
+            )
+            worker.signals.finished.connect(self._on_batch_host_finished)
+            self._batch_workers.append(worker)
+            self._batch_inflight += 1
+            self.pool.start(worker)
+
+        if self._batch_stop and self._batch_queue:
+            skipped = len(self._batch_queue)
+            self._batch_queue.clear()
+            self.output_log.appendPlainText(
+                f'(arrêt : {skipped} hôte(s) non démarré(s))\n'
+            )
+
+        if self._batch_inflight == 0 and not self._batch_queue:
+            self._finish_multi_host_batch()
+
+    @Slot(object)
+    def _on_batch_host_finished(self, result: object) -> None:
+        self._batch_inflight = max(0, self._batch_inflight - 1)
+        self._batch_hosts_done += 1
+
+        if isinstance(result, Exception):
+            self.output_log.appendPlainText(f'Erreur worker: {result}\n')
+            self._batch_total_failed += 1
+        elif isinstance(result, dict):
+            self.output_log.appendPlainText(result.get('text') or '')
+            self._batch_total_ran += int(result.get('ran') or 0)
+            self._batch_total_failed += int(result.get('failed') or 0)
+        else:
+            self.output_log.appendPlainText(f'Résultat inattendu: {result!r}\n')
+            self._batch_total_failed += 1
+
+        self.connection_status_label.setText(
+            f'Batch multi-hôte : {self._batch_hosts_done}/{self._batch_hosts_total} hôte(s)...'
+        )
+        self._pump_batch_queue()
+
+    def _finish_multi_host_batch(self) -> None:
+        self._batch_workers = []
+        self._batch_commands = []
+        self.run_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        summary = (
+            f'Batch terminé : {self._batch_hosts_done} hôte(s), '
+            f'{self._batch_total_ran} commande(s), {self._batch_total_failed} échec(s).'
+        )
+        self.connection_status_label.setText(summary)
+        self.connection_status_label.setStyleSheet(
+            'color: #34D399;' if self._batch_total_failed == 0 else 'color: #F87171;'
+        )
+
     def _on_stop_clicked(self):
         if self._run_worker is not None:
             self._run_worker.stop()
-            self.connection_status_label.setText("Arrêt demandé ; la commande en cours se termine avant l'arrêt.")
+            self.connection_status_label.setText(
+                "Arrêt demandé ; la commande en cours se termine avant l'arrêt."
+            )
+        if self._batch_busy():
+            self._batch_stop = True
+            self.connection_status_label.setText(
+                "Arrêt demandé ; les hôtes en cours se terminent, les suivants sont annulés."
+            )
 
     @Slot(str)
     def _on_run_progress(self, block: str):
@@ -516,6 +813,8 @@ class DeploymentView(QWidget):
     def shutdown(self) -> None:
         """Request any in-flight command run to stop; the worker checks
         the flag between commands so this is best-effort, not immediate."""
+        self._batch_stop = True
+        self._batch_queue.clear()
         if self._run_worker is not None:
             try:
                 self._run_worker.stop()

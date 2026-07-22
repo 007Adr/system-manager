@@ -36,8 +36,14 @@ from core.logging_config import get_logger
 
 logger = get_logger(__name__)
 
-_DEFAULT_TIMEOUT = 10.0
-_DEFAULT_EXEC_TIMEOUT = 30.0
+# Zero-Trust tunnels (Twingate/etc.) often delay the first TCP/SSH banner;
+# keep generous defaults so connect() does not fail with
+# "Error reading SSH protocol banner" on a reachable host.
+_DEFAULT_TIMEOUT = 30.0
+_DEFAULT_BANNER_TIMEOUT = 45.0
+_DEFAULT_AUTH_TIMEOUT = 45.0
+_DEFAULT_EXEC_TIMEOUT = 45.0
+_KEEPALIVE_SECONDS = 30
 
 
 def _connect(
@@ -60,17 +66,41 @@ def _connect(
     # See module docstring: AutoAddPolicy trusts unknown host keys on
     # first connect. Deliberate home-lab tradeoff, not an oversight.
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    connect_timeout = max(float(timeout), _DEFAULT_TIMEOUT)
+    banner_timeout = _DEFAULT_BANNER_TIMEOUT
+    auth_timeout = _DEFAULT_AUTH_TIMEOUT
+
+    # Fresh TCP for Paramiko. disabled_algorithms left unset — Twingate /
+    # OpenSSH peers have been sensitive to filtering.
     client.connect(
         hostname=host,
         port=port,
         username=username,
         password=password or None,
         key_filename=key_filename or None,
-        timeout=timeout,
+        timeout=connect_timeout,
+        banner_timeout=banner_timeout,
+        auth_timeout=auth_timeout,
         allow_agent=False,
         look_for_keys=False,
     )
+    transport = client.get_transport()
+    if transport is not None:
+        try:
+            # Reinforce banner patience on the live transport (ZTNA lag).
+            transport.banner_timeout = banner_timeout
+            transport.set_keepalive(_KEEPALIVE_SECONDS)
+        except Exception:
+            logger.debug('SSH transport keepalive/banner_timeout setup failed', exc_info=True)
     return client
+
+
+def _timeout_suffix() -> str:
+    return (
+        f" (timeout={_DEFAULT_TIMEOUT:.0f}s, "
+        f"banner_timeout={_DEFAULT_BANNER_TIMEOUT:.0f}s, "
+        f"auth_timeout={_DEFAULT_AUTH_TIMEOUT:.0f}s)"
+    )
 
 
 def _describe_connection_error(exc: Exception, host: str, port: int) -> str:
@@ -86,16 +116,30 @@ def _describe_connection_error(exc: Exception, host: str, port: int) -> str:
     if paramiko is not None and isinstance(exc, paramiko.BadHostKeyException):
         return "Clé d'hôte inattendue reçue du serveur (conflit de known_hosts)."
     if paramiko is not None and isinstance(exc, paramiko.SSHException):
-        return f"Erreur du protocole SSH : {exc}"
+        raw = str(exc) or ''
+        if 'Error reading SSH protocol banner' in raw or 'banner' in raw.lower():
+            # Evidence: TCP often succeeds via Twingate while the peer closes
+            # immediately with no SSH- banner (EOF) — not a slow-banner timeout.
+            return (
+                f"Le port {host}:{port} accepte TCP mais n'envoie aucune bannière SSH "
+                "(connexion fermée immédiatement / EOF), ou la bannière est trop lente. "
+                "Vérifiez que sshd tourne sur la cible et que Twingate autorise bien la "
+                "ressource SSH (pas seulement ICMP/ping)."
+                + _timeout_suffix()
+            )
+        return f"Erreur du protocole SSH : {exc}" + _timeout_suffix()
     if isinstance(exc, socket.timeout):
-        return f"Délai d'attente dépassé en connectant à {host}:{port} (hôte injoignable ou port filtré)."
+        return (
+            f"Délai d'attente dépassé en connectant à {host}:{port} "
+            f"(hôte injoignable ou port filtré).{_timeout_suffix()}"
+        )
     if isinstance(exc, ConnectionRefusedError):
         return f"Connexion refusée par {host}:{port} (aucun service SSH à l'écoute ?)."
     if isinstance(exc, socket.gaierror):
         return f"Impossible de résoudre l'hôte '{host}'."
     if isinstance(exc, OSError):
-        return f"Erreur réseau en joignant {host}:{port} : {exc}"
-    return f"Erreur inattendue : {exc}"
+        return f"Erreur réseau en joignant {host}:{port} : {exc}" + _timeout_suffix()
+    return f"Erreur inattendue : {exc}" + _timeout_suffix()
 
 
 def test_connection(

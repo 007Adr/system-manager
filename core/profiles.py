@@ -31,6 +31,7 @@ PROFILE_COMPLET = 'complet'
 
 _ALL_VIEWS = [
     'dashboard',
+    'command_center',
     'storage',
     'network',
     'routing',
@@ -40,6 +41,8 @@ _ALL_VIEWS = [
     'performance',
     'incidents',
     'deployment',
+    'automation',
+    'copilot',
 ]
 
 

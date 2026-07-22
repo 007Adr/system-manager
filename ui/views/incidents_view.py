@@ -106,6 +106,10 @@ class IncidentsView(QWidget):
             for col, item in enumerate(items):
                 if color is not None:
                     item.setBackground(QBrush(color))
+                    # Dark theme QSS forces light text (#E2E8F0); on pale
+                    # yellow/red row backgrounds that becomes illegible —
+                    # force black foreground for warning/critical rows.
+                    item.setForeground(QBrush(QColor(0, 0, 0)))
                 self.table.setItem(row, col, item)
         self.table.setSortingEnabled(True)
         self.status_label.setText(f'{len(records)} incident(s)')

@@ -17,7 +17,10 @@ import json
 
 from core.paths import get_config_path
 
-_latency_time_re = re.compile(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", re.IGNORECASE)
+_latency_time_re = re.compile(
+    r"(?:time|temps|zeit|tiempo)[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms",
+    re.IGNORECASE,
+)
 
 # Config persistence (uses the shared ~/.system_manager directory)
 _CONFIG_FILE = get_config_path("latency_targets.json")
