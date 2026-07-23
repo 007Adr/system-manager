@@ -38,14 +38,32 @@ pip install -r requirements.txt -r requirements-dev.txt
 python main.py
 ```
 
+### Daemon privilégié (recommandé)
+
+Les mutations système (pare-feu, kill process, cleaner, Proxmox, SSH) passent
+par un **daemon** local. Voir [`docs/daemon.md`](docs/daemon.md).
+
+```bash
+# Terminal admin
+python -m daemon
+# Puis GUI en utilisateur normal
+python main.py
+```
+
+`SM_USE_DAEMON=0` force le mode legacy in-process.
+
 ## Build exécutable (PyInstaller onedir)
 
 ```powershell
 python build.py
+pyinstaller --noconfirm daemon.spec
 ```
 
-Sortie : `dist/SystemManager/` (zippez **tout** le dossier pour une release).  
+Sortie : `dist/SystemManager/` et `dist/SystemManagerDaemon/` (zippez **tout** chaque dossier pour une release).  
 SQLite / DuckDB **non** embarqués : créés au runtime sous `~/.system_manager/`.
+
+Unités service : `packaging/system-manager-daemon.service` (systemd),
+`packaging/install_windows_service_nssm.bat` (NSSM).
 
 ## Données locales
 
@@ -55,19 +73,24 @@ SQLite / DuckDB **non** embarqués : créés au runtime sous `~/.system_manager/
 | `~/.system_manager/telemetry.duckdb` | Séries temporelles (CPU, latence, …) |
 | `~/.system_manager/playbooks/` | Playbooks YAML |
 | `~/.system_manager/*.json` | Thème, profil, SSH/Proxmox (secrets dans le **keyring** OS) |
+| `~/.system_manager/daemon.token` | Token Bearer IPC (0600) |
+| `~/.system_manager/run/daemon.sock` | Socket Unix du daemon (Linux/macOS) |
 | `logs/system_manager.log` | Journal applicatif (rotation) |
 
 ## Architecture (aperçu)
 
 ```
-main.py
-core/          # paths, SQLite, DuckDB, job_scheduler, vault, destructive_guard
-modules/       # logique Qt-free (network, security, automation, telemetry, aiops, …)
-ui/            # views, workers, tray, thèmes Deep Space
-build.py + system_manager.spec
+main.py                 # lanceur GUI
+daemon/                 # service privilégié JSON-RPC (python -m daemon)
+client/                 # DaemonClient + helpers privileged.*
+core/                   # paths, SQLite, DuckDB, job_scheduler, vault, destructive_guard
+modules/                # logique Qt-free (network, security, automation, telemetry, …)
+ui/                     # views, workers, tray, thèmes Deep Space
+build.py + system_manager.spec + daemon.spec
 ```
 
-Principes : modules sans Qt · workers asynchrones · secrets hors fichiers · actions destructives gardées (dry-run / lecture seule).
+Principes : modules sans Qt · workers asynchrones · secrets hors fichiers ·
+actions destructives via daemon + `destructive_guard` · mode dégradé GUI si daemon down.
 
 ## Tests
 

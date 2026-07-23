@@ -1,0 +1,26 @@
+[Unit]
+Description=System Manager privileged daemon (JSON-RPC IPC)
+Documentation=file:///opt/system-manager/docs/daemon.md
+After=network.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/system-manager
+# Prefer the frozen binary when installed; fall back to venv module.
+ExecStart=/opt/system-manager/SystemManagerDaemon/SystemManagerDaemon
+# Alternative (dev):
+# ExecStart=/opt/system-manager/.venv/bin/python -m daemon
+Restart=on-failure
+RestartSec=3
+# Logs: application also writes under ~/.system_manager / configured logging
+StandardOutput=journal
+StandardError=journal
+# Environment
+Environment=PYTHONUNBUFFERED=1
+# Restrict ambient capabilities if desired (optional hardening)
+# NoNewPrivileges=false
+
+[Install]
+WantedBy=multi-user.target

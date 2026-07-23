@@ -1,11 +1,15 @@
-"""Hypervisor view: active Proxmox VE API control — configure a
-connection (host/user/API token), then browse cluster nodes and manage
-VMs/LXC containers (start/stop/reboot) directly from the app.
+"""Hypervisor view: agnostic multi-hypervisor manager.
+
+Auto-detects the hypervisors usable from this machine (Hyper-V,
+VirtualBox, VMware Workstation, KVM/libvirt — via the daemon's
+``system.hv.*`` RPCs) and shows one tab per available provider, plus a
+Proxmox VE tab (remote provider, kept with its config dialog +
+credential-vault flow).
 
 Complementary to the Infrastructure view's passive LAN hypervisor scan
-(``ui/views/infrastructure_view.py``): this view actively authenticates
-against a real Proxmox VE cluster the user has explicitly configured,
-via ``modules/system/proxmox.py``.
+(``ui/views/infrastructure_view.py``): this view actively inventories
+and controls (start/stop/reboot) VMs on providers explicitly detected
+or configured.
 """
 from __future__ import annotations
 
@@ -17,13 +21,15 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget,
     QTableWidgetItem, QHeaderView, QDialog, QFormLayout, QLineEdit,
-    QCheckBox, QDialogButtonBox, QMessageBox,
+    QCheckBox, QDialogButtonBox, QMessageBox, QTabWidget,
 )
 
 from core.credential_vault import get_credential, is_backend_available, set_credential
 from core.logging_config import get_logger
 from core.paths import get_config_path
-from modules.system.proxmox import list_nodes, list_vms, test_connection, vm_action
+from modules.system.proxmox import test_connection
+from client.privileged import hv_detect, hv_list_targets, hv_list_vms, hv_vm_action
+from ui.services.daemon_status import degraded_message, privileged_actions_allowed
 from ui.workers import FuncWorker
 
 logger = get_logger(__name__)
@@ -203,27 +209,318 @@ class ProxmoxConfigDialog(QDialog):
 _STATUS_COLORS = {
     'running': QColor('#34D399'),
     'online': QColor('#34D399'),
+    'paused': QColor('#FBBF24'),
     'stopped': QColor('#94A3B8'),
     'offline': QColor('#F87171'),
 }
 
+_STATUS_LABELS_FR = {
+    'running': 'En cours',
+    'stopped': 'Arrêtée',
+    'paused': 'En pause',
+    'online': 'En ligne',
+    'offline': 'Hors ligne',
+    'unknown': 'Inconnu',
+}
 
-class HypervisorView(QWidget):
-    """Proxmox VE supervision: configure once, then browse nodes and
-    manage VMs/LXC containers (start/stop/reboot)."""
+_VM_TYPE_LABELS = {
+    'qemu': 'VM (QEMU)',
+    'lxc': 'LXC',
+    'hyperv': 'Hyper-V',
+    'vbox': 'VirtualBox',
+    'vmware': 'VMware',
+    'kvm': 'KVM',
+}
 
-    def __init__(self, parent: Optional[QWidget] = None):
+
+def _fmt_metric(value: Any) -> str:
+    """Metric cell text: '—' when the provider doesn't supply it."""
+    if value is None:
+        return '—'
+    try:
+        return f'{float(value):.1f}'
+    except (TypeError, ValueError):
+        return '—'
+
+
+def _style_status_item(item: QTableWidgetItem, status: str) -> None:
+    color = _STATUS_COLORS.get((status or '').lower())
+    if color is not None:
+        item.setForeground(color)
+
+
+class ProviderTab(QWidget):
+    """Generic per-provider tab: targets table + VMs table + lifecycle
+    buttons, fed by the generic ``system.hv.*`` RPCs. Local providers
+    (Hyper-V/VirtualBox/VMware/libvirt) have a single 'local' target;
+    the Proxmox subclass adds config + multi-node support."""
+
+    def __init__(self, provider: Dict[str, Any], parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.pool = QThreadPool.globalInstance()
-        self.connection: Optional[Dict[str, Any]] = None
-        self._current_node: Optional[str] = None
+        self.provider_id = str(provider.get('provider_id') or '')
+        self.display_name = str(provider.get('display_name') or self.provider_id)
+        self._current_target: Optional[str] = None
         self._loading = False
 
         root = QVBoxLayout(self)
 
+        self._build_header(root, provider)
+
+        self.status_label = QLabel('')
+        self.status_label.setWordWrap(True)
+        root.addWidget(self.status_label)
+
+        # --- Targets table -----------------------------------------------
+        targets_row = QHBoxLayout()
+        targets_row.addWidget(QLabel('<b>Cibles / Nœuds</b>'))
+        targets_row.addStretch()
+        self.refresh_targets_btn = QPushButton('Actualiser')
+        self.refresh_targets_btn.clicked.connect(self.refresh_targets)
+        targets_row.addWidget(self.refresh_targets_btn)
+        root.addLayout(targets_row)
+
+        self.targets_table = QTableWidget(0, 5)
+        self.targets_table.setHorizontalHeaderLabels(['Cible', 'Statut', 'CPU %', 'RAM %', 'Disque %'])
+        th = self.targets_table.horizontalHeader()
+        th.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in range(1, 5):
+            th.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.targets_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.targets_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.targets_table.setAlternatingRowColors(True)
+        self.targets_table.setMaximumHeight(140)
+        self.targets_table.itemSelectionChanged.connect(self._on_target_selected)
+        root.addWidget(self.targets_table)
+
+        # --- VMs table -----------------------------------------------------
+        vms_row = QHBoxLayout()
+        self.vms_header_label = QLabel('<b>VMs / Conteneurs</b>')
+        vms_row.addWidget(self.vms_header_label)
+        vms_row.addStretch()
+        self.refresh_vms_btn = QPushButton('Actualiser')
+        self.refresh_vms_btn.clicked.connect(self.refresh_vms)
+        vms_row.addWidget(self.refresh_vms_btn)
+        root.addLayout(vms_row)
+
+        self.vms_table = QTableWidget(0, 7)
+        self.vms_table.setHorizontalHeaderLabels(
+            ['ID', 'Nom', 'Type', 'Statut', 'CPU %', 'RAM %', 'Actions']
+        )
+        vh = self.vms_table.horizontalHeader()
+        vh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        vh.setSectionResizeMode(1, QHeaderView.Stretch)
+        for col in (2, 3, 4, 5, 6):
+            vh.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.vms_table.setAlternatingRowColors(True)
+        root.addWidget(self.vms_table, stretch=1)
+
+        self._post_init(provider)
+
+    # --- hooks the Proxmox subclass overrides ---------------------------
+
+    def _build_header(self, root: QVBoxLayout, provider: Dict[str, Any]) -> None:
+        detail = str(provider.get('detail') or '')
+        version = provider.get('version')
+        parts = [f'<b>{self.display_name}</b>']
+        if version:
+            parts.append(f'version {version}')
+        header = QLabel(' — '.join(parts))
+        root.addWidget(header)
+        if detail:
+            detail_label = QLabel(detail)
+            detail_label.setWordWrap(True)
+            detail_label.setStyleSheet('color: #94A3B8;')
+            root.addWidget(detail_label)
+
+    def connection(self) -> Optional[Dict[str, Any]]:
+        """Remote credentials for the RPC ``connection`` param; local
+        providers need none."""
+        return None
+
+    def can_query(self) -> bool:
+        return True
+
+    def _post_init(self, provider: Dict[str, Any]) -> None:
+        self.refresh_targets()
+
+    # --- targets -----------------------------------------------------------
+
+    def refresh_targets(self) -> None:
+        if self._loading or not self.can_query():
+            return
+        self._loading = True
+        self.status_label.setText('Récupération des cibles en cours...')
+        worker = FuncWorker(hv_list_targets, self.provider_id, self.connection())
+        worker.signals.finished.connect(self._on_targets_loaded)
+        self.pool.start(worker)
+
+    def _on_targets_loaded(self, result) -> None:
+        self._loading = False
+        if isinstance(result, Exception):
+            self.status_label.setText(f'Erreur : {result}')
+            self.targets_table.setRowCount(0)
+            self.vms_table.setRowCount(0)
+            return
+
+        targets: List[Dict[str, Any]] = result or []
+        if targets and 'error' in targets[0]:
+            self.status_label.setText(f"Échec de la récupération des cibles : {targets[0]['error']}")
+            self.targets_table.setRowCount(0)
+            self.vms_table.setRowCount(0)
+            return
+
+        self.targets_table.setRowCount(len(targets))
+        for row, target in enumerate(targets):
+            name_item = QTableWidgetItem(str(target.get('name') or target.get('id') or ''))
+            name_item.setData(Qt.UserRole, str(target.get('id') or ''))
+            self.targets_table.setItem(row, 0, name_item)
+            status = str(target.get('status') or 'unknown')
+            status_item = QTableWidgetItem(_STATUS_LABELS_FR.get(status, status))
+            _style_status_item(status_item, status)
+            self.targets_table.setItem(row, 1, status_item)
+            self.targets_table.setItem(row, 2, QTableWidgetItem(_fmt_metric(target.get('cpu_percent'))))
+            self.targets_table.setItem(row, 3, QTableWidgetItem(_fmt_metric(target.get('mem_percent'))))
+            self.targets_table.setItem(row, 4, QTableWidgetItem(_fmt_metric(target.get('disk_percent'))))
+
+        if not targets:
+            self.status_label.setText('Aucune cible retournée par cet hyperviseur.')
+            self.vms_table.setRowCount(0)
+        else:
+            self.status_label.setText(
+                f'{len(targets)} cible(s) — sélectionnez-en une pour voir ses VMs.'
+            )
+            self.targets_table.selectRow(0)
+
+    def _on_target_selected(self) -> None:
+        rows = self.targets_table.selectionModel().selectedRows()
+        if not rows:
+            self._current_target = None
+            return
+        item = self.targets_table.item(rows[0].row(), 0)
+        self._current_target = item.data(Qt.UserRole) if item else None
+        label = item.text() if item else ''
+        self.vms_header_label.setText(f'<b>VMs / Conteneurs — {label}</b>')
+        self.refresh_vms()
+
+    # --- VMs -----------------------------------------------------------------
+
+    def refresh_vms(self) -> None:
+        if not self._current_target or not self.can_query():
+            return
+        worker = FuncWorker(hv_list_vms, self.provider_id, self._current_target, self.connection())
+        worker.signals.finished.connect(self._on_vms_loaded)
+        self.pool.start(worker)
+
+    def _on_vms_loaded(self, result) -> None:
+        if isinstance(result, Exception):
+            self.status_label.setText(f'Erreur lors de la récupération des VMs : {result}')
+            self.vms_table.setRowCount(0)
+            return
+
+        vms: List[Dict[str, Any]] = result or []
+        if vms and 'error' in vms[0]:
+            self.status_label.setText(f"Échec de la récupération des VMs : {vms[0]['error']}")
+            self.vms_table.setRowCount(0)
+            return
+
+        self.vms_table.setRowCount(len(vms))
+        for row, vm in enumerate(vms):
+            self.vms_table.setItem(row, 0, QTableWidgetItem(str(vm.get('id') or '')))
+            self.vms_table.setItem(row, 1, QTableWidgetItem(str(vm.get('name') or '')))
+            vm_type = str(vm.get('vm_type') or '')
+            self.vms_table.setItem(row, 2, QTableWidgetItem(_VM_TYPE_LABELS.get(vm_type, vm_type)))
+            status = str(vm.get('status') or 'unknown')
+            status_item = QTableWidgetItem(_STATUS_LABELS_FR.get(status, status))
+            _style_status_item(status_item, status)
+            self.vms_table.setItem(row, 3, status_item)
+            self.vms_table.setItem(row, 4, QTableWidgetItem(_fmt_metric(vm.get('cpu_percent'))))
+            self.vms_table.setItem(row, 5, QTableWidgetItem(_fmt_metric(vm.get('mem_percent'))))
+            self.vms_table.setCellWidget(row, 6, self._make_action_cell(vm))
+
+        if not vms:
+            self.status_label.setText('Aucune VM trouvée sur cette cible.')
+
+    def _make_action_cell(self, vm: Dict[str, Any]) -> QWidget:
+        container = QWidget()
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(4)
+
+        status = str(vm.get('status') or 'unknown')
+        vm_id = str(vm.get('id') or '')
+        vm_type = str(vm.get('vm_type') or '')
+        name = str(vm.get('name') or vm_id)
+
+        start_btn = QPushButton('Démarrer')
+        stop_btn = QPushButton('Arrêter')
+        reboot_btn = QPushButton('Redémarrer')
+        start_btn.setEnabled(status != 'running')
+        stop_btn.setEnabled(status == 'running')
+        reboot_btn.setEnabled(status == 'running')
+
+        start_btn.clicked.connect(lambda: self._on_vm_action(vm_id, vm_type, 'start', name, confirm=False))
+        stop_btn.clicked.connect(lambda: self._on_vm_action(vm_id, vm_type, 'stop', name, confirm=True))
+        reboot_btn.clicked.connect(lambda: self._on_vm_action(vm_id, vm_type, 'reboot', name, confirm=True))
+
+        for btn in (start_btn, stop_btn, reboot_btn):
+            layout.addWidget(btn)
+        return container
+
+    def _on_vm_action(self, vm_id: str, vm_type: str, action: str, name: str, confirm: bool) -> None:
+        if not self._current_target or not self.can_query():
+            return
+
+        if confirm:
+            action_label = {'stop': 'arrêter', 'reboot': 'redémarrer'}.get(action, action)
+            reply = QMessageBox.question(
+                self, 'Confirmation',
+                f"Voulez-vous vraiment {action_label} « {name} » ({self.display_name}) ?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+
+        if not privileged_actions_allowed():
+            QMessageBox.warning(self, 'Hyperviseur', degraded_message())
+            return
+
+        self.status_label.setText(f"Action « {action} » en cours sur {name}...")
+        worker = FuncWorker(
+            hv_vm_action, self.provider_id, self._current_target, vm_id, action,
+            vm_type, self.connection(),
+        )
+        worker.signals.finished.connect(lambda result: self._on_vm_action_done(result, name))
+        self.pool.start(worker)
+
+    def _on_vm_action_done(self, result: Any, name: str) -> None:
+        if isinstance(result, Exception):
+            QMessageBox.warning(self, 'Erreur', f'Erreur inattendue : {result}')
+            self.status_label.setText(f"Erreur lors de l'action sur {name}.")
+            self.refresh_vms()
+            return
+        if isinstance(result, dict) and result.get('success'):
+            self.status_label.setText(result.get('message', 'Action effectuée avec succès.'))
+        else:
+            error = result.get('error', 'Erreur inconnue.') if isinstance(result, dict) else 'Erreur inconnue.'
+            QMessageBox.warning(self, 'Action échouée', error)
+            self.status_label.setText(f"Échec de l'action sur {name}.")
+        self.refresh_vms()
+
+
+class ProxmoxTab(ProviderTab):
+    """Proxmox VE tab: same tables as the generic tab, plus the existing
+    connection dialog + credential-vault flow. The connection (host,
+    user, token) is passed to every ``system.hv.*`` call and never
+    stored daemon-side."""
+
+    def __init__(self, provider: Dict[str, Any], parent: Optional[QWidget] = None):
+        self._connection: Optional[Dict[str, Any]] = None
+        super().__init__(provider, parent)
+
+    def _build_header(self, root: QVBoxLayout, provider: Dict[str, Any]) -> None:
         header_row = QHBoxLayout()
-        header = QLabel('<b>Hyperviseur (Proxmox VE)</b>')
-        header_row.addWidget(header)
+        header_row.addWidget(QLabel(f'<b>{self.display_name}</b>'))
         header_row.addStretch()
         self.configure_btn = QPushButton('Configurer')
         self.configure_btn.clicked.connect(self._on_configure)
@@ -241,66 +538,17 @@ class HypervisorView(QWidget):
         self.vault_warning.setVisible(not is_backend_available())
         root.addWidget(self.vault_warning)
 
-        self.status_label = QLabel('Non configuré — cliquez sur « Configurer » pour définir une connexion.')
-        self.status_label.setWordWrap(True)
-        root.addWidget(self.status_label)
+    def connection(self) -> Optional[Dict[str, Any]]:
+        return self._connection
 
-        # --- Nodes table -----------------------------------------------
-        nodes_row = QHBoxLayout()
-        nodes_row.addWidget(QLabel('<b>Nœuds</b>'))
-        nodes_row.addStretch()
-        self.refresh_nodes_btn = QPushButton('Actualiser')
-        self.refresh_nodes_btn.clicked.connect(self.refresh_nodes)
-        self.refresh_nodes_btn.setEnabled(False)
-        nodes_row.addWidget(self.refresh_nodes_btn)
-        root.addLayout(nodes_row)
+    def can_query(self) -> bool:
+        return self._connection is not None
 
-        self.nodes_table = QTableWidget(0, 5)
-        self.nodes_table.setHorizontalHeaderLabels(['Nœud', 'Statut', 'CPU %', 'RAM %', 'Disque %'])
-        nh = self.nodes_table.horizontalHeader()
-        nh.setSectionResizeMode(0, QHeaderView.Stretch)
-        for col in range(1, 5):
-            nh.setSectionResizeMode(col, QHeaderView.ResizeToContents)
-        self.nodes_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.nodes_table.setSelectionMode(QTableWidget.SingleSelection)
-        self.nodes_table.setAlternatingRowColors(True)
-        self.nodes_table.setMaximumHeight(160)
-        self.nodes_table.itemSelectionChanged.connect(self._on_node_selected)
-        root.addWidget(self.nodes_table)
-
-        # --- VMs / containers table --------------------------------------
-        vms_row = QHBoxLayout()
-        self.vms_header_label = QLabel('<b>VMs / Conteneurs</b>')
-        vms_row.addWidget(self.vms_header_label)
-        vms_row.addStretch()
-        self.refresh_vms_btn = QPushButton('Actualiser')
-        self.refresh_vms_btn.clicked.connect(self.refresh_vms)
-        self.refresh_vms_btn.setEnabled(False)
-        vms_row.addWidget(self.refresh_vms_btn)
-        root.addLayout(vms_row)
-
-        self.vms_table = QTableWidget(0, 7)
-        self.vms_table.setHorizontalHeaderLabels(
-            ['VMID', 'Nom', 'Type', 'Statut', 'CPU %', 'RAM %', 'Actions']
+    def _post_init(self, provider: Dict[str, Any]) -> None:
+        self.status_label.setText(
+            'Non configuré — cliquez sur « Configurer » pour définir une connexion Proxmox VE.'
         )
-        vh = self.vms_table.horizontalHeader()
-        vh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        vh.setSectionResizeMode(1, QHeaderView.Stretch)
-        for col in (2, 3, 4, 5):
-            vh.setSectionResizeMode(col, QHeaderView.ResizeToContents)
-        vh.setSectionResizeMode(6, QHeaderView.ResizeToContents)
-        self.vms_table.setAlternatingRowColors(True)
-        root.addWidget(self.vms_table, stretch=1)
-
         self._try_auto_connect()
-
-    @staticmethod
-    def _style_status_item(item: QTableWidgetItem, status: str) -> None:
-        color = _STATUS_COLORS.get((status or '').lower())
-        if color is not None:
-            item.setForeground(color)
-
-    # --- configuration -------------------------------------------------
 
     def _try_auto_connect(self) -> None:
         """On first show, silently try to reuse a previously saved
@@ -321,19 +569,17 @@ class HypervisorView(QWidget):
                 "le stockage sécurisé — merci de reconfigurer."
             )
             return
-        self.connection = {
+        self._connection = {
             'host': saved.get('host', ''),
             'user': saved.get('user', ''),
             'token_name': saved.get('token_name', ''),
             'token_value': token_value,
             'verify_ssl': bool(saved.get('verify_ssl', False)),
         }
-        self.refresh_nodes_btn.setEnabled(True)
-        self.refresh_vms_btn.setEnabled(True)
-        self.refresh_nodes()
+        self.refresh_targets()
 
     def _on_configure(self) -> None:
-        initial = self.connection
+        initial = self._connection
         if initial is None:
             config = _load_config()
             account_id = config.get('last_account_id')
@@ -344,169 +590,89 @@ class HypervisorView(QWidget):
         if dialog.exec() == QDialog.Accepted:
             fields = dialog.result_connection()
             if fields:
-                self.connection = fields
-                self.refresh_nodes_btn.setEnabled(True)
-                self.refresh_vms_btn.setEnabled(True)
+                self._connection = fields
                 self.vault_warning.setVisible(not is_backend_available())
-                self.refresh_nodes()
+                self.refresh_targets()
 
-    # --- nodes -----------------------------------------------------------
 
-    def refresh_nodes(self) -> None:
-        if self.connection is None or self._loading:
+class HypervisorView(QWidget):
+    """Multi-hypervisor supervision: auto-detects the providers usable
+    from this machine and shows one tab per provider (Proxmox VE always
+    present as a configurable remote provider)."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.pool = QThreadPool.globalInstance()
+        self._detecting = False
+
+        root = QVBoxLayout(self)
+
+        header_row = QHBoxLayout()
+        header_row.addWidget(QLabel('<b>Hyperviseurs</b>'))
+        header_row.addStretch()
+        self.redetect_btn = QPushButton('Redétecter')
+        self.redetect_btn.clicked.connect(self._start_detection)
+        header_row.addWidget(self.redetect_btn)
+        root.addLayout(header_row)
+
+        self.banner_label = QLabel('Détection des hyperviseurs en cours...')
+        self.banner_label.setWordWrap(True)
+        root.addWidget(self.banner_label)
+
+        self.tabs = QTabWidget()
+        root.addWidget(self.tabs, stretch=1)
+
+        self._start_detection()
+
+    def _start_detection(self) -> None:
+        if self._detecting:
             return
-        self._loading = True
-        self.status_label.setText('Connexion et récupération des nœuds en cours...')
-        c = self.connection
-        worker = FuncWorker(list_nodes, c['host'], c['user'], c['token_name'], c['token_value'], c['verify_ssl'])
-        worker.signals.finished.connect(self._on_nodes_loaded)
+        self._detecting = True
+        self.redetect_btn.setEnabled(False)
+        self.banner_label.setText('Détection des hyperviseurs en cours...')
+        worker = FuncWorker(hv_detect)
+        worker.signals.finished.connect(self._on_detected)
         self.pool.start(worker)
 
-    def _on_nodes_loaded(self, result) -> None:
-        self._loading = False
+    def _on_detected(self, result) -> None:
+        self._detecting = False
+        self.redetect_btn.setEnabled(True)
         if isinstance(result, Exception):
-            self.status_label.setText(f'Erreur: {result}')
-            self.nodes_table.setRowCount(0)
-            self.vms_table.setRowCount(0)
-            return
-
-        nodes: List[Dict[str, Any]] = result or []
-        if nodes and 'error' in nodes[0]:
-            self.status_label.setText(f"Échec de la connexion : {nodes[0]['error']}")
-            self.nodes_table.setRowCount(0)
-            self.vms_table.setRowCount(0)
-            return
-
-        self.nodes_table.setRowCount(len(nodes))
-        for row, node in enumerate(nodes):
-            self.nodes_table.setItem(row, 0, QTableWidgetItem(node.get('node', '')))
-            status_item = QTableWidgetItem(node.get('status', 'unknown'))
-            self._style_status_item(status_item, node.get('status', ''))
-            self.nodes_table.setItem(row, 1, status_item)
-            cpu = node.get('cpu_percent')
-            self.nodes_table.setItem(row, 2, QTableWidgetItem(f'{cpu:.1f}' if cpu is not None else '—'))
-            mem = node.get('mem_percent')
-            self.nodes_table.setItem(row, 3, QTableWidgetItem(f'{mem:.1f}' if mem is not None else '—'))
-            disk = node.get('disk_percent')
-            self.nodes_table.setItem(row, 4, QTableWidgetItem(f'{disk:.1f}' if disk is not None else '—'))
-
-        if not nodes:
-            self.status_label.setText('Connecté, mais aucun nœud retourné par le cluster.')
-        else:
-            self.status_label.setText(f'{len(nodes)} nœud(s) — sélectionnez-en un pour voir ses VMs/conteneurs.')
-            self.nodes_table.selectRow(0)
-
-    def _on_node_selected(self) -> None:
-        rows = self.nodes_table.selectionModel().selectedRows()
-        if not rows:
-            self._current_node = None
-            return
-        item = self.nodes_table.item(rows[0].row(), 0)
-        self._current_node = item.text() if item else None
-        self.vms_header_label.setText(f"<b>VMs / Conteneurs — {self._current_node}</b>")
-        self.refresh_vms()
-
-    # --- VMs / containers -------------------------------------------------
-
-    def refresh_vms(self) -> None:
-        if self.connection is None or not self._current_node:
-            return
-        c = self.connection
-        worker = FuncWorker(
-            list_vms, c['host'], c['user'], c['token_name'], c['token_value'],
-            self._current_node, c['verify_ssl'],
-        )
-        worker.signals.finished.connect(self._on_vms_loaded)
-        self.pool.start(worker)
-
-    def _on_vms_loaded(self, result) -> None:
-        if isinstance(result, Exception):
-            self.status_label.setText(f'Erreur lors de la récupération des VMs: {result}')
-            self.vms_table.setRowCount(0)
-            return
-
-        vms: List[Dict[str, Any]] = result or []
-        if vms and 'error' in vms[0]:
-            self.status_label.setText(f"Échec de la récupération des VMs : {vms[0]['error']}")
-            self.vms_table.setRowCount(0)
-            return
-
-        self.vms_table.setRowCount(len(vms))
-        for row, vm in enumerate(vms):
-            self.vms_table.setItem(row, 0, QTableWidgetItem(str(vm.get('vmid', ''))))
-            self.vms_table.setItem(row, 1, QTableWidgetItem(vm.get('name', '')))
-            self.vms_table.setItem(row, 2, QTableWidgetItem('LXC' if vm.get('vm_type') == 'lxc' else 'VM (QEMU)'))
-            status = vm.get('status', 'unknown')
-            status_item = QTableWidgetItem(status)
-            self._style_status_item(status_item, status)
-            self.vms_table.setItem(row, 3, status_item)
-            cpu = vm.get('cpu_percent')
-            self.vms_table.setItem(row, 4, QTableWidgetItem(f'{cpu:.1f}' if cpu is not None else '—'))
-            mem = vm.get('mem_percent')
-            self.vms_table.setItem(row, 5, QTableWidgetItem(f'{mem:.1f}' if mem is not None else '—'))
-            self.vms_table.setCellWidget(row, 6, self._make_action_cell(vm))
-
-    def _make_action_cell(self, vm: Dict[str, Any]) -> QWidget:
-        container = QWidget()
-        layout = QHBoxLayout(container)
-        layout.setContentsMargins(2, 2, 2, 2)
-        layout.setSpacing(4)
-
-        status = vm.get('status', 'unknown')
-        vmid = vm.get('vmid')
-        vm_type = vm.get('vm_type')
-        name = vm.get('name') or str(vmid)
-
-        start_btn = QPushButton('Démarrer')
-        stop_btn = QPushButton('Arrêter')
-        reboot_btn = QPushButton('Redémarrer')
-        start_btn.setEnabled(status != 'running')
-        stop_btn.setEnabled(status == 'running')
-        reboot_btn.setEnabled(status == 'running')
-
-        start_btn.clicked.connect(lambda: self._on_vm_action(vmid, vm_type, 'start', name, confirm=False))
-        stop_btn.clicked.connect(lambda: self._on_vm_action(vmid, vm_type, 'stop', name, confirm=True))
-        reboot_btn.clicked.connect(lambda: self._on_vm_action(vmid, vm_type, 'reboot', name, confirm=True))
-
-        for btn in (start_btn, stop_btn, reboot_btn):
-            layout.addWidget(btn)
-        return container
-
-    def _on_vm_action(self, vmid: int, vm_type: str, action: str, name: str, confirm: bool) -> None:
-        if self.connection is None or not self._current_node:
-            return
-
-        if confirm:
-            action_label = {'stop': 'arrêter', 'reboot': 'redémarrer'}.get(action, action)
-            reply = QMessageBox.question(
-                self, 'Confirmation',
-                f"Voulez-vous vraiment {action_label} « {name} » ({vm_type}, VMID {vmid}) ?",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            self.banner_label.setText(
+                f'Échec de la détection des hyperviseurs : {result}'
             )
-            if reply != QMessageBox.Yes:
-                return
-
-        c = self.connection
-        self.status_label.setText(f"Action « {action} » en cours sur {name} (VMID {vmid})...")
-        worker = FuncWorker(
-            vm_action, c['host'], c['user'], c['token_name'], c['token_value'],
-            self._current_node, vmid, vm_type, action, c['verify_ssl'],
-        )
-        worker.signals.finished.connect(lambda result: self._on_vm_action_done(result, name))
-        self.pool.start(worker)
-
-    def _on_vm_action_done(self, result: Any, name: str) -> None:
-        if isinstance(result, Exception):
-            QMessageBox.warning(self, 'Erreur', f'Erreur inattendue: {result}')
-            self.status_label.setText(f'Erreur lors de l\'action sur {name}.')
-            self.refresh_vms()
             return
-        if result.get('success'):
-            self.status_label.setText(result.get('message', 'Action effectuée avec succès.'))
+
+        providers: List[Dict[str, Any]] = result or []
+        self.tabs.clear()
+
+        available_names: List[str] = []
+        for provider in providers:
+            provider_id = str(provider.get('provider_id') or '')
+            display_name = str(provider.get('display_name') or provider_id)
+            available = bool(provider.get('available'))
+            requires_config = bool(provider.get('requires_config'))
+            if provider_id == 'proxmox':
+                # Remote provider: always shown, config dialog + vault flow.
+                self.tabs.addTab(ProxmoxTab(provider), display_name)
+                continue
+            if not available and not requires_config:
+                continue
+            available_names.append(display_name)
+            self.tabs.addTab(ProviderTab(provider), display_name)
+
+        if available_names:
+            self.banner_label.setText(
+                'Hyperviseurs détectés sur cette machine : '
+                + ', '.join(available_names)
+                + ' — Proxmox VE disponible via configuration.'
+            )
         else:
-            QMessageBox.warning(self, 'Action échouée', result.get('error', 'Erreur inconnue.'))
-            self.status_label.setText(f"Échec de l'action sur {name}.")
-        self.refresh_vms()
+            self.banner_label.setText(
+                'Aucun hyperviseur détecté sur cette machine — configurez Proxmox VE '
+                'dans son onglet, ou installez Hyper-V, VirtualBox, VMware Workstation '
+                'ou KVM/libvirt puis cliquez sur « Redétecter ».'
+            )
 
     def shutdown(self) -> None:
         # Only single-shot QRunnables are used here (no persistent

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
 from core.logging_config import get_logger
-from modules.network.ztna_control import activate_domain, detect_ztna_clients, list_domains
+from client.privileged import vpn_detect, vpn_set_active_domain, vpn_status
 
 logger = get_logger(__name__)
 
@@ -41,9 +41,7 @@ _NAV_LABELS: Tuple[Tuple[str, str], ...] = (
 
 # Best-effort, in-memory round-robin position per ZTNA client so repeated
 # "toggle" invocations actually cycle through available domains/profiles
-# instead of always reactivating the same one. modules/network/ztna_control
-# itself is stateless (no "currently active" query), so this is the
-# simplest cycling behaviour the module's public API actually supports.
+# instead of always reactivating the same one.
 _ztna_cycle_index: Dict[str, int] = {}
 
 
@@ -57,29 +55,52 @@ class Command:
 
 def _toggle_ztna_tunnel() -> Tuple[bool, str]:
     """Activate the next available domain/profile on the first detected
-    ZTNA/VPN client. Runs on a background thread (see
-    ``_dispatch_ztna_toggle``) since it shells out / touches the
-    filesystem. Never raises; mirrors ``activate_domain``'s
-    ``(success, message)`` contract.
+    ZTNA/VPN client that supports domain switching. Never raises.
     """
-    clients = [c for c in detect_ztna_clients() if c.available]
+    try:
+        vpns = vpn_detect()
+    except Exception as exc:
+        logger.debug('vpn_detect failed in palette', exc_info=True)
+        return False, f'Détection VPN impossible: {exc}'
+
+    clients = [
+        v for v in (vpns or [])
+        if v.get('installed')
+        and v.get('id') in ('wireguard', 'tailscale', 'twingate')
+        and (v.get('capabilities') or {}).get('switch_domain')
+    ]
     if not clients:
         return False, 'Aucun client ZTNA/VPN détecté sur ce système.'
 
     client = clients[0]
-    domains = list_domains(client.client)
+    client_id = str(client.get('id') or '')
+    label = str(client.get('label') or client_id)
+    domains = list(client.get('domains') or [])
+    if not domains:
+        try:
+            status = vpn_status(client_id)
+            if isinstance(status, dict):
+                domains = list(status.get('domains') or [])
+        except Exception:
+            domains = []
     if not domains:
         return False, (
-            f"Aucun profil/domaine listable automatiquement pour {client.label}. "
+            f"Aucun profil/domaine listable automatiquement pour {label}. "
             "Ouvrez l'onglet Réseau > ZTNA pour en saisir un manuellement."
         )
 
-    idx = _ztna_cycle_index.get(client.client, 0) % len(domains)
+    idx = _ztna_cycle_index.get(client_id, 0) % len(domains)
     domain = domains[idx]
-    _ztna_cycle_index[client.client] = idx + 1
+    _ztna_cycle_index[client_id] = idx + 1
 
-    success, message = activate_domain(client.client, domain)
-    return success, f'[{client.label}] {message}'
+    try:
+        result = vpn_set_active_domain(client_id, domain)
+    except Exception as exc:
+        logger.debug('vpn_set_active_domain failed in palette', exc_info=True)
+        return False, f'[{label}] Erreur: {exc}'
+    success = bool((result or {}).get('success'))
+    message = str((result or {}).get('message') or '')
+    return success, f'[{label}] {message}'
 
 
 def _dispatch_ztna_toggle(main_window) -> None:
@@ -88,6 +109,11 @@ def _dispatch_ztna_toggle(main_window) -> None:
     dispatch convention used throughout ``ui/views/*`` and
     ``main_window.py``."""
     from ui.workers import FuncWorker  # local import: keeps this module importable/testable without a QApplication
+    from ui.services.daemon_status import degraded_message, privileged_actions_allowed
+
+    if not privileged_actions_allowed():
+        main_window.status.showMessage(degraded_message(), 8000)
+        return
 
     main_window.status.showMessage('Basculement du tunnel ZTNA en cours...')
 

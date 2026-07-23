@@ -1,4 +1,4 @@
-"""S.M.A.R.T. disk health via the `smartctl` CLI (smartmontools).
+r"""S.M.A.R.T. disk health via the `smartctl` CLI (smartmontools).
 
 Rather than adding a heavier PyPI dependency (`pysmart`/`PySMART` is itself
 just a thin Python wrapper that shells out to `smartctl` under the hood),

@@ -21,9 +21,11 @@ _KIND_COLORS = {
     'local': QColor('#22D3EE'),
     'gateway': QColor('#F59E0B'),
     'lan_device': QColor('#34D399'),
+    'lan_host': QColor('#34D399'),
     'wan_hop': QColor('#A78BFA'),
     'ssh': QColor('#60A5FA'),
     'proxmox': QColor('#F472B6'),
+    'vm': QColor('#C084FC'),
     'ztna': QColor('#FB7185'),
 }
 
@@ -31,9 +33,11 @@ _KIND_GLYPHS = {
     'local': 'H',
     'gateway': 'G',
     'lan_device': 'H',
+    'lan_host': 'H',
     'wan_hop': 'W',
     'ssh': 'S',
     'proxmox': 'P',
+    'vm': 'V',
     'ztna': 'Z',
 }
 
@@ -41,11 +45,15 @@ _KIND_LABELS = {
     'local': 'Hôte local',
     'gateway': 'Passerelle',
     'lan_device': 'Appareil LAN',
+    'lan_host': 'Hôte LAN',
     'wan_hop': 'Saut WAN',
     'ssh': 'SSH',
     'proxmox': 'Proxmox',
+    'vm': 'Machine virtuelle',
     'ztna': 'ZTNA',
 }
+
+_DAEMON_REQUIRED_MSG = 'Daemon requis pour la topologie live'
 
 
 def _glyph_for(kind: Optional[str]) -> str:
@@ -347,33 +355,89 @@ class CommandCenterView(QWidget):
         payload['ip'] = payload.get('host') or ''
         self.run_playbook_requested.emit(payload)
 
+    @staticmethod
+    def _fetch_topology_via_daemon() -> Dict[str, Any]:
+        """Call daemon ``network.topology.snapshot``; empty graph if unreachable."""
+        from client.ipc_client import (
+            DaemonUnavailable,
+            DaemonError,
+            get_daemon_client,
+            is_daemon_reachable,
+        )
+
+        empty = {
+            'version': 1,
+            'nodes': [],
+            'edges': [],
+            'errors': [_DAEMON_REQUIRED_MSG],
+            'local': {'hostname': '', 'ips': []},
+        }
+        try:
+            if not is_daemon_reachable():
+                return empty
+            raw = get_daemon_client().call('network.topology.snapshot', {})
+        except (DaemonUnavailable, DaemonError, OSError, ConnectionError) as exc:
+            logger.info('Command Center topology: daemon unavailable (%s)', exc)
+            return empty
+        except Exception as exc:
+            logger.warning('Command Center topology RPC failed: %s', exc, exc_info=True)
+            return {
+                **empty,
+                'errors': [f'Erreur topologie: {exc}'],
+            }
+
+        if isinstance(raw, dict) and 'data' in raw and 'ok' in raw:
+            data = raw.get('data')
+            if isinstance(data, dict):
+                return data
+            return empty
+        if isinstance(raw, dict):
+            return raw
+        return empty
+
     def refresh(self) -> None:
         if self._busy:
             return
         self._busy = True
         self.status_label.setText('Construction du graphe…')
-        from modules.network.graph_model import build_command_graph
-        worker = FuncWorker(build_command_graph)
+        worker = FuncWorker(self._fetch_topology_via_daemon)
         worker.signals.finished.connect(self._on_graph)
         self.pool.start(worker)
 
     def _on_graph(self, result) -> None:
         self._busy = False
         if isinstance(result, Exception):
-            self.status_label.setText(f'Erreur: {result}')
+            self._graph = {
+                'nodes': [],
+                'edges': [],
+                'errors': [_DAEMON_REQUIRED_MSG, str(result)],
+            }
+            self._redraw()
+            self.status_label.setText(_DAEMON_REQUIRED_MSG)
             return
-        self._graph = result or {'nodes': [], 'edges': []}
+        self._graph = result or {'nodes': [], 'edges': [], 'errors': []}
         self._redraw()
         n = self._graph.get('node_count', len(self._graph.get('nodes') or []))
         e = self._graph.get('edge_count', len(self._graph.get('edges') or []))
-        self.status_label.setText(f'{n} nœud(s), {e} lien(s)')
+        status = f'{n} nœud(s), {e} lien(s)'
+        errors = [str(x) for x in (self._graph.get('errors') or []) if x]
+        if errors:
+            status = f'{status} — {"; ".join(errors[:3])}'
+            if len(errors) > 3:
+                status += f' (+{len(errors) - 3})'
+        self.status_label.setText(status)
 
     def _redraw(self) -> None:
         self.scene.clear()
         nodes = self._graph.get('nodes') or []
         edges = self._graph.get('edges') or []
         if not nodes:
-            self.scene.addText('Aucun nœud')
+            errors = self._graph.get('errors') or []
+            msg = _DAEMON_REQUIRED_MSG if any(
+                _DAEMON_REQUIRED_MSG in str(e) for e in errors
+            ) else 'Aucun nœud'
+            text_item = self.scene.addText(msg)
+            text_item.setDefaultTextColor(QColor('#94A3B8'))
             self._clear_details()
             return
 

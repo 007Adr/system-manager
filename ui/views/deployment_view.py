@@ -34,7 +34,9 @@ from core.credential_vault import (
 from core.exceptions import CredentialVaultError
 from core.logging_config import get_logger
 from core.paths import get_config_path
-from modules.network.ssh_client import test_connection, run_commands
+from modules.network.ssh_client import test_connection
+from client.privileged import ssh_run_commands
+from ui.services.daemon_status import degraded_message, privileged_actions_allowed
 from ui.workers import FuncWorker
 
 logger = get_logger(__name__)
@@ -94,7 +96,7 @@ def _run_commands_on_host(
     label = account_id or f'{username}@{host}:{port}'
     blocks.append(f'======== {label} ========\n')
     try:
-        for command, output_text, exit_status in run_commands(
+        for command, output_text, exit_status in ssh_run_commands(
             host, port, username, password, commands,
             key_filename=key_filename,
             stop_flag=stop_flag,
@@ -157,7 +159,7 @@ class RunCommandsWorker(QRunnable):
         ran = 0
         failed = 0
         try:
-            for command, output_text, exit_status in run_commands(
+            for command, output_text, exit_status in ssh_run_commands(
                 self.host, self.port, self.username, self.password, self.commands,
                 key_filename=self.key_filename,
                 stop_flag=lambda: self._stop_requested,
@@ -634,6 +636,10 @@ class DeploymentView(QWidget):
     def _on_run_commands_clicked(self):
         if self._batch_busy():
             QMessageBox.information(self, 'En cours', 'Une exécution est déjà en cours.')
+            return
+
+        if not privileged_actions_allowed():
+            QMessageBox.warning(self, 'Déploiement SSH', degraded_message())
             return
 
         raw_commands = self.commands_edit.toPlainText()

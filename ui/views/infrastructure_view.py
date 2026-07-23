@@ -10,7 +10,8 @@ from PySide6.QtCore import QThreadPool
 
 from core.logging_config import get_logger
 from modules.system.hypervisor import detect_local_services, scan_lan_for_hypervisors
-from modules.system.cleaner import clean_temp_files, run_full_cleanup
+from client.privileged import cleaner_clean_temp_files, cleaner_run_full_cleanup
+from ui.services.daemon_status import degraded_message, privileged_actions_allowed
 from ui.workers import FuncWorker
 
 logger = get_logger(__name__)
@@ -209,7 +210,7 @@ class CleanupTab(QWidget):
     def _on_preview(self):
         self.status_label.setText('Aperçu en cours…')
         self.preview_btn.setEnabled(False)
-        worker = FuncWorker(clean_temp_files, True)
+        worker = FuncWorker(cleaner_clean_temp_files, True)
         worker.signals.finished.connect(self._on_preview_done)
         self.pool.start(worker)
 
@@ -238,9 +239,12 @@ class CleanupTab(QWidget):
         )
         if reply != QMessageBox.Yes:
             return
+        if not privileged_actions_allowed():
+            QMessageBox.warning(self, 'Nettoyage', degraded_message())
+            return
         self.status_label.setText('Nettoyage en cours…')
         self.run_btn.setEnabled(False)
-        worker = FuncWorker(run_full_cleanup, False)
+        worker = FuncWorker(cleaner_run_full_cleanup, False)
         worker.signals.finished.connect(self._on_run_done)
         self.pool.start(worker)
 

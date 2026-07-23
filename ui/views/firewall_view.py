@@ -13,13 +13,14 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QThreadPool, QSortFilterProxyModel
 from PySide6.QtGui import QStandardItemModel, QStandardItem
 
-from modules.security.firewall import (
-    list_firewall_status_and_rules,
-    set_rule_enabled,
-    delete_rule,
-    add_simple_rule,
-    reorder_rule,
+from client.privileged import (
+    firewall_add_simple_rule,
+    firewall_delete_rule,
+    firewall_list_rules,
+    firewall_reorder_rule,
+    firewall_set_rule_enabled,
 )
+from ui.services.daemon_status import degraded_message, privileged_actions_allowed
 from ui.workers import FuncWorker
 
 
@@ -176,7 +177,7 @@ class FirewallView(QWidget):
 
     def load_firewall(self, refresh: bool = False):
         self.status_label.setText('Chargement…')
-        worker = FuncWorker(list_firewall_status_and_rules)
+        worker = FuncWorker(firewall_list_rules)
         worker.signals.finished.connect(self.on_firewall_loaded)
         self.pool.start(worker)
 
@@ -232,7 +233,10 @@ class FirewallView(QWidget):
             self.rules_table.setRowHidden(row, needle not in hay)
 
     def _on_toggle_rule(self, name: str, enabled: bool):
-        worker = FuncWorker(set_rule_enabled, name, enabled)
+        if not privileged_actions_allowed():
+            QMessageBox.warning(self, 'Pare-feu', degraded_message())
+            return
+        worker = FuncWorker(firewall_set_rule_enabled, name, enabled)
         worker.signals.finished.connect(self._on_mutation_done)
         self.pool.start(worker)
 
@@ -252,7 +256,10 @@ class FirewallView(QWidget):
         )
         if reply != QMessageBox.Yes:
             return
-        worker = FuncWorker(delete_rule, name)
+        if not privileged_actions_allowed():
+            QMessageBox.warning(self, 'Pare-feu', degraded_message())
+            return
+        worker = FuncWorker(firewall_delete_rule, name)
         worker.signals.finished.connect(self._on_mutation_done_reload)
         self.pool.start(worker)
 
@@ -264,8 +271,11 @@ class FirewallView(QWidget):
         if not vals['name']:
             QMessageBox.warning(self, 'Pare-feu', 'Le nom de la règle est requis.')
             return
+        if not privileged_actions_allowed():
+            QMessageBox.warning(self, 'Pare-feu', degraded_message())
+            return
         worker = FuncWorker(
-            add_simple_rule,
+            firewall_add_simple_rule,
             vals['name'],
             vals['direction'],
             vals['action'],
@@ -290,7 +300,9 @@ class FirewallView(QWidget):
         moved_name = names[min(row, len(names) - 1)] if names else ''
         if not moved_name:
             return
-        worker = FuncWorker(reorder_rule, moved_name, row)
+        if not privileged_actions_allowed():
+            return
+        worker = FuncWorker(firewall_reorder_rule, moved_name, row)
         worker.signals.finished.connect(self._on_mutation_done)
         self.pool.start(worker)
 

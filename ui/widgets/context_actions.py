@@ -17,10 +17,11 @@ from PySide6.QtCore import QThreadPool
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QWidget
 
+from client.privileged import firewall_block_ip
 from core.logging_config import get_logger
 from modules.network.inspector import quick_ping
 from modules.network.traceroute import TracerouteHop, traceroute
-from modules.security import firewall
+from ui.services.daemon_status import degraded_message, privileged_actions_allowed
 from ui.workers import FuncWorker
 
 logger = get_logger(__name__)
@@ -152,6 +153,9 @@ def add_block_ip_action(
     action = menu.addAction(label)
 
     def _trigger() -> None:
+        if not privileged_actions_allowed():
+            QMessageBox.warning(parent, "Bloquer l'IP", degraded_message())
+            return
         reply = QMessageBox.question(
             parent,
             'Confirmation',
@@ -162,7 +166,8 @@ def add_block_ip_action(
         if reply != QMessageBox.Yes:
             return
 
-        worker = FuncWorker(firewall.block_ip, ip)
+        # Phase 1 POC: route via DaemonClient when SM_USE_DAEMON / daemon up
+        worker = FuncWorker(firewall_block_ip, ip)
 
         def _on_finished(result) -> None:
             if on_result is not None:

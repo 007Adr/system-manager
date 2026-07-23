@@ -20,8 +20,9 @@ from PySide6.QtWidgets import (
 
 from core.logging_config import get_logger
 from core.safe_subprocess import validate_pid
-from modules.system.process_control import kill_pid
+from client.privileged import process_kill_pid
 from ui.command_registry import Command, build_commands
+from ui.services.daemon_status import degraded_message, privileged_actions_allowed
 from ui.workers import FuncWorker
 
 logger = get_logger(__name__)
@@ -273,9 +274,13 @@ class CommandPalette(QDialog):
         if reply != QMessageBox.Yes:
             return
 
+        if not privileged_actions_allowed():
+            QMessageBox.warning(self, 'Daemon', degraded_message())
+            return
+
         try:
             self.main_window.status.showMessage(f'Arrêt du processus PID {pid_int} en cours...')
-            worker = FuncWorker(kill_pid, pid_int)
+            worker = FuncWorker(process_kill_pid, pid_int)
             worker.signals.finished.connect(self._on_kill_finished)
             self.main_window.pool.start(worker)
         except Exception:

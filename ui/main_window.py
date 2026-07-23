@@ -29,9 +29,15 @@ from ui.views.copilot_view import CopilotView
 
 from ui.services.tray_manager import TrayManager, load_app_icon
 from ui.services.alert_service import AlertService
+from ui.services.daemon_status import (
+    create_status_label,
+    degraded_message,
+    get_daemon_status_service,
+)
 from ui.styles import theme_manager
 from ui.widgets.pip_widget import PipWidget
 from ui.widgets.command_palette import CommandPalette
+from client.ipc_client import daemon_mode_enabled
 from core.database import get_database
 from core.logging_config import get_logger
 from core import destructive_guard
@@ -164,6 +170,11 @@ class MainWindow(QMainWindow):
 
         # status bar
         self.status = self.statusBar()
+        self._daemon_status_label = create_status_label(self)
+        self.status.addPermanentWidget(self._daemon_status_label)
+        self._daemon_status = get_daemon_status_service(self)
+        self._daemon_status.status_changed.connect(self._on_daemon_status_changed)
+        self._daemon_status.start()
 
         self._build_menus()
 
@@ -181,6 +192,8 @@ class MainWindow(QMainWindow):
         self.alert_service.alert_raised.connect(self._on_alert_raised)
         self.alert_service.start()
 
+        # When daemon mode is active and reachable, jobs run inside the daemon
+        # (avoid double scheduler). Otherwise keep legacy in-GUI scheduler.
         self._init_background_jobs()
 
         # default navigation to dashboard
@@ -550,8 +563,26 @@ class MainWindow(QMainWindow):
 
     # --- lifecycle -----------------------------------------------------------------
 
+    def _on_daemon_status_changed(self, connected: bool, label: str) -> None:
+        if connected:
+            self.status.showMessage(label, 3000)
+        else:
+            # Degraded GUI: privileged actions disabled; read-only still works
+            import os
+            flag = os.environ.get('SM_USE_DAEMON', '1').strip().lower()
+            if flag not in ('0', 'false', 'no', 'off'):
+                self.status.showMessage(degraded_message(), 8000)
+
     def _init_background_jobs(self) -> None:
-        """Register scheduler handlers and start the 2s tick timer."""
+        """Register scheduler handlers and start the 2s tick timer.
+
+        Skipped when the privileged daemon is in use — jobs live there instead.
+        """
+        if daemon_mode_enabled():
+            logger.info('Daemon mode active: GUI job scheduler disabled (runs in daemon)')
+            self._scheduler_timer = None
+            return
+
         try:
             from core.job_scheduler import get_scheduler
             scheduler = get_scheduler()
@@ -653,17 +684,25 @@ class MainWindow(QMainWindow):
 
     def _shutdown_all(self):
         """Stop every timer/thread/worker so the process can exit cleanly."""
+        try:
+            if getattr(self, '_daemon_status', None) is not None:
+                self._daemon_status.stop()
+        except Exception:
+            logger.debug('Error stopping daemon status service', exc_info=True)
+
         if self._scheduler_timer is not None:
             try:
                 self._scheduler_timer.stop()
             except Exception:
                 logger.exception('Error stopping scheduler timer')
 
-        try:
-            from core.job_scheduler import get_scheduler
-            get_scheduler().shutdown()
-        except Exception:
-            logger.debug('Error shutting down job scheduler', exc_info=True)
+        # Only shut down the in-process scheduler if we own it (not daemon mode)
+        if not daemon_mode_enabled():
+            try:
+                from core.job_scheduler import get_scheduler
+                get_scheduler().shutdown()
+            except Exception:
+                logger.debug('Error shutting down job scheduler', exc_info=True)
 
         try:
             self.alert_service.shutdown()

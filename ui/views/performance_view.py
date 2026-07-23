@@ -10,7 +10,9 @@ from typing import List
 import psutil
 
 from modules.performance.metrics import _collector, MetricsCollector, ProcessEntry
-from modules.system.process_control import build_process_tree, kill_process_tree
+from modules.system.process_control import build_process_tree
+from client.privileged import process_kill_tree
+from ui.services.daemon_status import degraded_message, privileged_actions_allowed
 from ui.workers import FuncWorker
 
 
@@ -125,7 +127,10 @@ class ProcessTreeTab(QWidget):
         )
         if reply != QMessageBox.Yes:
             return
-        worker = FuncWorker(kill_process_tree, pid)
+        if not privileged_actions_allowed():
+            QMessageBox.warning(self, 'Arborescence', degraded_message())
+            return
+        worker = FuncWorker(process_kill_tree, pid)
         worker.signals.finished.connect(self._on_kill_done)
         self.pool.start(worker)
 

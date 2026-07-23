@@ -6,6 +6,10 @@ Build with:
 or:
     pyinstaller --noconfirm system_manager.spec
 
+Also build the privileged daemon (separate artefact):
+    pyinstaller --noconfirm daemon.spec
+→ ``dist/SystemManagerDaemon/``
+
 Mode: **onedir** (folder ``dist/SystemManager/`` containing
 ``SystemManager.exe`` + ``_internal/``). Chosen over onefile because a
 PySide6 SOC app pulls Qt plugins, pyqtgraph, qtawesome fonts, scapy,

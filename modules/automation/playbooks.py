@@ -171,13 +171,13 @@ def _exec_ssh(step: Dict[str, Any], context: Dict[str, Any], dry_run: bool,
         return True
 
     try:
-        from modules.network.ssh_client import run_commands
+        from client.privileged import ssh_run_commands
     except Exception as exc:
         messages.append(f'SSH indisponible: {exc}')
         return False
 
     ok = True
-    for command, output, exit_status in run_commands(
+    for command, output, exit_status in ssh_run_commands(
         host, port, user, password, commands, key_filename=key,
     ):
         messages.append(f'SSH {command}: exit={exit_status}\n{output}')
@@ -214,8 +214,8 @@ def _exec_proxmox(step: Dict[str, Any], context: Dict[str, Any], dry_run: bool,
         return True
 
     try:
-        from modules.system.proxmox import vm_action
-        result = vm_action(
+        from client.privileged import proxmox_vm_action
+        result = proxmox_vm_action(
             str(host), str(user), str(token_name), str(token_value),
             str(node), int(vmid), str(vm_type), action, verify_ssl=verify_ssl,
         )
@@ -244,8 +244,8 @@ def _exec_firewall(step: Dict[str, Any], context: Dict[str, Any], dry_run: bool,
         messages.append(f'[dry-run] Firewall block_ip {ip}')
         return True
     try:
-        from modules.security.firewall import block_ip
-        result = block_ip(str(ip))
+        from client.privileged import firewall_block_ip
+        result = firewall_block_ip(str(ip))
     except Exception as exc:
         messages.append(f'Firewall échec: {exc}')
         return False
